@@ -47,12 +47,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_gs.add_argument("--objects-spec", help="Optional JSON specifying 3D object boxes / categories / material hints")
     p_gs.add_argument("--scale", type=float, default=1.0, help="Metric scale multiplier")
     p_gs.add_argument("--scale-evidence", default="uncalibrated_3dgs")
+    p_gs.add_argument("--input-up-axis", choices=("auto", "z", "y", "-y"), default="auto", help="Input up axis (auto detects COLMAP -y vs Blender/Isaac z)")
     p_gs.add_argument("--no-align-gravity", action="store_true", help="Keep original coordinate orientation")
     p_gs.add_argument("--min-opacity", type=float, default=0.1)
     p_gs.add_argument("--plane-threshold", type=float, default=0.015)
     p_gs.add_argument("--cluster-voxel", type=float, default=0.035)
     p_gs.add_argument("--min-cluster-points", type=int, default=15)
     p_gs.add_argument("--mesh-resolution", type=int, default=14)
+    p_gs.add_argument("--max-object-extent", type=float, default=1.6)
+    p_gs.add_argument("--max-objects", type=int, default=16)
+    p_gs.add_argument("--workspace-radius", type=float, help="Optional XY radius around support center for foreground extraction")
 
     # 3. cousins (Digital Twin -> Digital Cousins)
     p_cs = sub.add_parser("cousins", help="Generate N physically-valid Digital Cousin scenes from a frozen Digital Twin")
@@ -134,11 +138,15 @@ def main(argv: list[str] | None = None) -> int:
             scale_factor=ns.scale,
             scale_evidence=ns.scale_evidence,
             align_gravity=not ns.no_align_gravity,
+            input_up_axis=ns.input_up_axis,
             min_opacity=ns.min_opacity,
             plane_threshold_m=ns.plane_threshold,
             cluster_voxel_m=ns.cluster_voxel,
             min_cluster_points=ns.min_cluster_points,
             mesh_resolution=ns.mesh_resolution,
+            max_object_extent_m=ns.max_object_extent,
+            max_objects=ns.max_objects,
+            workspace_radius_m=ns.workspace_radius,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

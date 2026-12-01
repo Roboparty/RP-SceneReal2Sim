@@ -385,8 +385,13 @@ def fit_support_plane_ransac(
     distance_threshold: float = 0.015,
     iterations: int = 300,
     seed: int = 42,
+    max_sample_points: int = 25000,
 ) -> tuple[np.ndarray, float, np.ndarray]:
-    """Fit dominant horizontal support plane n·x + d = 0 via deterministic RANSAC."""
+    """Fit dominant horizontal support plane n·x + d = 0 via deterministic RANSAC.
+
+    Subsamples deterministically up to `max_sample_points` during candidate search
+    so million-Gaussian scans finish in <0.2s, then refines on full inliers.
+    """
     n_pts = xyz.shape[0]
     up = np.asarray(up_hint, dtype=np.float64)
     up /= np.linalg.norm(up) + 1e-12
@@ -394,25 +399,30 @@ def fit_support_plane_ransac(
         return up, 0.0, np.ones(n_pts, dtype=bool)
 
     rng = np.random.default_rng(seed)
-    best_inliers = np.zeros(n_pts, dtype=bool)
+    if n_pts > max_sample_points:
+        sub_idx = rng.choice(n_pts, size=max_sample_points, replace=False)
+        pts_s = xyz[sub_idx]
+    else:
+        pts_s = xyz
+    ns = pts_s.shape[0]
+
     best_normal = up.copy()
-    best_d = -float(np.percentile(xyz @ up, 10))
+    best_d = -float(np.percentile(pts_s @ up, 15))
     best_count = -1
 
-    # Always test the axis-aligned plane at the 10th/15th percentile of height first.
-    for pct in (5.0, 10.0, 20.0):
-        d_cand = -float(np.percentile(xyz @ up, pct))
-        inl = np.abs(xyz @ up + d_cand) <= distance_threshold
-        cnt = int(np.sum(inl))
+    # Test axis-aligned percentile planes across the lower-to-mid height range (tables often sit at 10-50%)
+    proj = pts_s @ up
+    for pct in (5.0, 10.0, 20.0, 30.0, 40.0, 50.0):
+        d_cand = -float(np.percentile(proj, pct))
+        cnt = int(np.sum(np.abs(proj + d_cand) <= distance_threshold))
         if cnt > best_count:
             best_count = cnt
-            best_inliers = inl
             best_normal = up.copy()
             best_d = d_cand
 
     for _ in range(iterations):
-        idx = rng.choice(n_pts, size=3, replace=False)
-        p0, p1, p2 = xyz[idx[0]], xyz[idx[1]], xyz[idx[2]]
+        idx = rng.choice(ns, size=3, replace=False)
+        p0, p1, p2 = pts_s[idx[0]], pts_s[idx[1]], pts_s[idx[2]]
         normal = np.cross(p1 - p0, p2 - p0)
         norm_len = float(np.linalg.norm(normal))
         if norm_len < 1e-8:
@@ -420,21 +430,21 @@ def fit_support_plane_ransac(
         normal /= norm_len
         if float(np.dot(normal, up)) < 0.0:
             normal = -normal
-        # Prefer planes roughly aligned with up_hint (within 35 deg)
         if float(np.dot(normal, up)) < 0.82:
             continue
         d = -float(np.dot(normal, p0))
-        inl = np.abs(xyz @ normal + d) <= distance_threshold
-        cnt = int(np.sum(inl))
+        cnt = int(np.sum(np.abs(pts_s @ normal + d) <= distance_threshold))
         if cnt > best_count:
             best_count = cnt
-            best_inliers = inl
             best_normal = normal
             best_d = d
 
-    # Refine normal & offset via SVD on inliers
-    if best_count >= 3:
-        inlier_pts = xyz[best_inliers]
+    # Refine normal & offset via SVD on full (or capped) inliers
+    full_inliers = np.abs(xyz @ best_normal + best_d) <= distance_threshold
+    if int(np.sum(full_inliers)) >= 3:
+        inlier_pts = xyz[full_inliers]
+        if inlier_pts.shape[0] > 50000:
+            inlier_pts = inlier_pts[rng.choice(inlier_pts.shape[0], size=50000, replace=False)]
         centroid = inlier_pts.mean(axis=0)
         centered = inlier_pts - centroid
         _, _, vt = np.linalg.svd(centered, full_matrices=False)
@@ -445,9 +455,42 @@ def fit_support_plane_ransac(
         refined_d = -float(np.dot(refined_normal, centroid))
         best_normal = refined_normal
         best_d = refined_d
-        best_inliers = np.abs(xyz @ best_normal + best_d) <= distance_threshold
+        full_inliers = np.abs(xyz @ best_normal + best_d) <= distance_threshold
 
-    return best_normal, best_d, best_inliers
+    return best_normal, best_d, full_inliers
+
+
+def _auto_select_up_hint(
+    xyz: np.ndarray,
+    *,
+    distance_threshold: float = 0.015,
+    seed: int = 42,
+) -> tuple[str, tuple[float, float, float]]:
+    """Detect whether a 3DGS scan is Z-up (Blender/Isaac/MuJoCo) or Y-up/Y-down (COLMAP/glTF)."""
+    rng = np.random.default_rng(seed)
+    pts = xyz[rng.choice(xyz.shape[0], size=min(xyz.shape[0], 20000), replace=False)] if xyz.shape[0] > 20000 else xyz
+    # Compare planar support density along Z-axis vs Y-axis
+    best_axis = "z"
+    best_score = -1.0
+    best_vec = (0.0, 0.0, 1.0)
+    for label, vec in (("z", (0.0, 0.0, 1.0)), ("-y", (0.0, -1.0, 0.0)), ("y", (0.0, 1.0, 0.0))):
+        normal, d, inl = fit_support_plane_ransac(
+            pts, up_hint=vec, distance_threshold=distance_threshold, iterations=120, seed=seed
+        )
+        inlier_ratio = float(np.mean(inl))
+        signed = pts @ normal + d
+        above_near = float(np.mean((signed > distance_threshold) & (signed < 1.5)))
+        below_near = float(np.mean((signed < -distance_threshold) & (signed > -1.5)))
+        # Support planes sit underneath foreground objects (more mass immediately above than below)
+        above_bonus = 1.15 if above_near >= below_near else 0.75
+        # Slight tie-breaker favoring Z-up when planar density is essentially identical
+        tie_bias = 1.02 if label == "z" else 1.0
+        score = inlier_ratio * above_bonus * tie_bias
+        if score > best_score:
+            best_score = score
+            best_axis = label
+            best_vec = vec
+    return best_axis, best_vec
 
 
 def _rotation_align_to_z(normal: np.ndarray) -> np.ndarray:
@@ -466,37 +509,41 @@ def _rotation_align_to_z(normal: np.ndarray) -> np.ndarray:
 
 
 def _largest_2d_component_mask(xy: np.ndarray, cell_size: float = 0.06) -> np.ndarray:
-    """Return boolean mask of the largest 8-connected 2D cluster in XY."""
+    """Return boolean mask of the largest 8-connected 2D cluster in XY (vectorized)."""
     n = xy.shape[0]
     if n == 0:
         return np.zeros(0, dtype=bool)
     coords = np.floor(xy / cell_size).astype(np.int64)
-    cell_to_pts: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
-    for idx, c in enumerate(coords):
-        cell_to_pts[(int(c[0]), int(c[1]))].append(idx)
-    visited: set[tuple[int, int]] = set()
-    best_pts: list[int] = []
+    uniq, inv, counts = np.unique(coords, axis=0, return_inverse=True, return_counts=True)
+    cell_to_uid = {(int(c[0]), int(c[1])): i for i, c in enumerate(uniq)}
+    visited = np.zeros(len(uniq), dtype=bool)
+    best_uids: list[int] = []
+    best_total = -1
     nbs = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
-    for key in sorted(cell_to_pts.keys()):
-        if key in visited:
+    for uid in range(len(uniq)):
+        if visited[uid]:
             continue
-        q = collections.deque([key])
-        visited.add(key)
-        pts: list[int] = []
+        q = collections.deque([uid])
+        visited[uid] = True
+        comp: list[int] = []
+        total = 0
         while q:
-            cx, cy = q.popleft()
-            pts.extend(cell_to_pts[(cx, cy)])
+            cur = q.popleft()
+            comp.append(cur)
+            total += int(counts[cur])
+            cx, cy = int(uniq[cur, 0]), int(uniq[cur, 1])
             for dx, dy in nbs:
-                nb = (cx + dx, cy + dy)
-                if nb in cell_to_pts and nb not in visited:
-                    visited.add(nb)
-                    q.append(nb)
-        if len(pts) > len(best_pts):
-            best_pts = pts
-    mask = np.zeros(n, dtype=bool)
-    if best_pts:
-        mask[best_pts] = True
-    return mask
+                nb_uid = cell_to_uid.get((cx + dx, cy + dy))
+                if nb_uid is not None and not visited[nb_uid]:
+                    visited[nb_uid] = True
+                    q.append(nb_uid)
+        if total > best_total:
+            best_total = total
+            best_uids = comp
+    keep_uid = np.zeros(len(uniq), dtype=bool)
+    if best_uids:
+        keep_uid[best_uids] = True
+    return keep_uid[inv]
 
 
 def align_cloud_to_support_plane(
@@ -505,11 +552,23 @@ def align_cloud_to_support_plane(
     distance_threshold: float = 0.015,
     align_gravity: bool = True,
     scale_factor: float = 1.0,
+    input_up_axis: str = "auto",
 ) -> tuple[GaussianCloud, dict[str, Any]]:
     """Scale and optionally align the dominant support plane to z = 0 (+Z up)."""
     xyz = cloud.xyz * float(scale_factor)
     scales = cloud.scales * float(scale_factor)
-    normal, d, inliers = fit_support_plane_ransac(xyz, distance_threshold=distance_threshold)
+
+    up_map = {"z": (0.0, 0.0, 1.0), "y": (0.0, 1.0, 0.0), "-y": (0.0, -1.0, 0.0)}
+    if input_up_axis == "auto":
+        detected_axis, up_hint = _auto_select_up_hint(xyz, distance_threshold=distance_threshold)
+    elif input_up_axis in up_map:
+        detected_axis, up_hint = input_up_axis, up_map[input_up_axis]
+    else:
+        raise ValueError(f"Unsupported input_up_axis: {input_up_axis!r}; expected auto|z|y|-y")
+
+    normal, d, inliers = fit_support_plane_ransac(
+        xyz, up_hint=up_hint, distance_threshold=distance_threshold
+    )
     if align_gravity:
         rot = _rotation_align_to_z(normal)
         xyz_aligned = xyz @ rot.T
@@ -532,13 +591,14 @@ def align_cloud_to_support_plane(
     inlier_mask = np.abs(xyz_aligned[:, 2]) <= distance_threshold
     if np.any(inlier_mask):
         inlier_indices = np.flatnonzero(inlier_mask)
-        # Keep the largest contiguous 2D support surface so detached room walls do not pollute bounds
         comp_mask = _largest_2d_component_mask(xyz_aligned[inlier_indices, :2], cell_size=0.06)
         primary_indices = inlier_indices[comp_mask] if np.any(comp_mask) else inlier_indices
         inlier_pts = xyz_aligned[primary_indices]
     else:
         inlier_pts = xyz_aligned
     support_info = {
+        "input_up_axis_requested": input_up_axis,
+        "input_up_axis_detected": detected_axis,
         "normal_original": [round(float(x), 6) for x in normal],
         "rotation_to_zup": [[round(float(v), 6) for v in row] for row in rot],
         "plane_z_after_align": 0.0 if align_gravity else round(float(plane_z), 6),
@@ -556,15 +616,18 @@ def _voxel_connected_components(
     voxel_size: float = 0.03,
     min_points: int = 12,
 ) -> list[np.ndarray]:
-    """Deterministic 26-connected 3D voxel clustering returning point index arrays."""
+    """Deterministic 26-connected 3D voxel clustering (vectorized for 1M+ clouds)."""
     if xyz.shape[0] == 0:
         return []
     coords = np.floor(xyz / voxel_size).astype(np.int64)
-    voxel_to_pts: dict[tuple[int, int, int], list[int]] = collections.defaultdict(list)
-    for idx, c in enumerate(coords):
-        voxel_to_pts[(int(c[0]), int(c[1]), int(c[2]))].append(idx)
+    uniq, inv, counts = np.unique(coords, axis=0, return_inverse=True, return_counts=True)
+    # Build CSR-style index from unique voxel id -> point indices
+    order = np.argsort(inv, kind="mergesort")
+    starts = np.zeros(len(uniq) + 1, dtype=np.int64)
+    np.cumsum(counts, out=starts[1:])
 
-    visited: set[tuple[int, int, int]] = set()
+    cell_to_uid = {(int(c[0]), int(c[1]), int(c[2])): i for i, c in enumerate(uniq)}
+    visited = np.zeros(len(uniq), dtype=bool)
     neighbors = [
         (dx, dy, dz)
         for dx in (-1, 0, 1)
@@ -573,23 +636,27 @@ def _voxel_connected_components(
         if not (dx == 0 and dy == 0 and dz == 0)
     ]
     clusters: list[np.ndarray] = []
-    for key in sorted(voxel_to_pts.keys()):
-        if key in visited:
+    for uid in range(len(uniq)):
+        if visited[uid]:
             continue
-        queue = collections.deque([key])
-        visited.add(key)
-        pts: list[int] = []
+        queue = collections.deque([uid])
+        visited[uid] = True
+        comp_uids: list[int] = []
+        total = 0
         while queue:
             cur = queue.popleft()
-            pts.extend(voxel_to_pts[cur])
-            cx, cy, cz = cur
+            comp_uids.append(cur)
+            total += int(counts[cur])
+            cx, cy, cz = int(uniq[cur, 0]), int(uniq[cur, 1]), int(uniq[cur, 2])
             for dx, dy, dz in neighbors:
-                nb = (cx + dx, cy + dy, cz + dz)
-                if nb in voxel_to_pts and nb not in visited:
-                    visited.add(nb)
+                nb = cell_to_uid.get((cx + dx, cy + dy, cz + dz))
+                if nb is not None and not visited[nb]:
+                    visited[nb] = True
                     queue.append(nb)
-        if len(pts) >= min_points:
-            clusters.append(np.asarray(sorted(pts), dtype=np.int64))
+        if total >= min_points:
+            slices = [order[starts[u]:starts[u + 1]] for u in comp_uids]
+            pts = np.sort(np.concatenate(slices))
+            clusters.append(pts)
 
     clusters.sort(key=lambda arr: (-len(arr), float(xyz[arr, 0].mean()), float(xyz[arr, 1].mean())))
     return clusters
@@ -605,6 +672,10 @@ def decompose_3dgs(
     cluster_voxel_m: float = 0.035,
     min_cluster_points: int = 15,
     box_pad_m: float = 0.005,
+    max_object_extent_m: float = 1.6,
+    min_object_extent_m: float = 0.02,
+    max_objects: int = 16,
+    workspace_radius_m: float | None = None,
 ) -> tuple[list[dict[str, Any]], GaussianCloud, str]:
     """Split a 3DGS cloud into foreground object clouds + excised background cloud."""
     n = cloud.count
@@ -672,18 +743,39 @@ def decompose_3dgs(
         )
         obj_counter = 0
         max_support_gap_m = max(0.05, 3.0 * plane_margin_m)
+        sup_center_xy = 0.5 * (smin[:2] + smax[:2])
+        accepted_boxes: list[tuple[np.ndarray, np.ndarray]] = []
         for rel_indices in clusters:
+            if obj_counter >= max_objects:
+                break
             abs_indices = cand_indices[rel_indices]
             pts = cloud.xyz[abs_indices]
-            # Keep only clusters physically resting near the support surface inside its XY footprint;
-            # floating backdrop fragments or detached wall segments remain in the background cloud.
-            z_min_c = float(pts[:, 2].min())
+            bmin_c = pts.min(axis=0)
+            bmax_c = pts.max(axis=0)
+            extent_c = bmax_c - bmin_c
+            # Filter out giant wall/room slabs and tiny dust specks
+            if float(extent_c.max()) > max_object_extent_m or float(extent_c.max()) < min_object_extent_m:
+                continue
+            # Keep only clusters physically resting near the support surface inside its XY footprint
+            z_min_c = float(bmin_c[2])
             c_xy = pts[:, :2].mean(axis=0)
             if z_min_c > plane_z + max_support_gap_m:
                 continue
             if not (smin[0] <= c_xy[0] <= smax[0] and smin[1] <= c_xy[1] <= smax[1]):
                 continue
+            if workspace_radius_m is not None and float(np.linalg.norm(c_xy - sup_center_xy)) > workspace_radius_m:
+                continue
+            # Skip sub-fragments whose 3D AABB intersects an already-accepted larger object
+            overlaps_existing = False
+            for ab_min, ab_max in accepted_boxes:
+                ov = np.minimum(bmax_c, ab_max) - np.maximum(bmin_c, ab_min)
+                if np.all(ov > 0.003):
+                    overlaps_existing = True
+                    break
+            if overlaps_existing:
+                continue
             obj_counter += 1
+            accepted_boxes.append((bmin_c, bmax_c))
             mask = np.zeros(n, dtype=bool)
             mask[abs_indices] = True
             fg_assigned |= mask
@@ -1180,11 +1272,22 @@ def write_scene_mjcf(scene_doc: dict[str, Any], out_dir: Path) -> Path:
         asset_lines.append(
             f'    <material name="{oid}_mat" rgba="{c[0]:.4f} {c[1]:.4f} {c[2]:.4f} 1" roughness="{rough:.4f}" specular="{max(0.05, 1.0 - rough):.3f}"/>'
         )
-        asset_lines.append(f'    <mesh name="{oid}_mesh" file="{mesh_rel}"/>')
+        use_mesh = bool(mesh_rel) and (out_dir / mesh_rel).is_file() and min(dims) >= 0.008
+        if use_mesh:
+            asset_lines.append(f'    <mesh name="{oid}_mesh" file="{mesh_rel}"/>')
+            geom_tag = (
+                f'      <geom name="{oid}_col" type="mesh" mesh="{oid}_mesh" mass="{mass:.5f}" '
+                f'material="{oid}_mat" friction="{mu:.3f} 0.005 0.001"/>'
+            )
+        else:
+            geom_tag = (
+                f'      <geom name="{oid}_col" type="box" size="{hx_o:.5f} {hy_o:.5f} {hz_o:.5f}" '
+                f'mass="{mass:.5f}" material="{oid}_mat" friction="{mu:.3f} 0.005 0.001"/>'
+            )
         body_lines.extend([
             f'    <body name="{oid}" pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}" quat="{q[0]:.6f} {q[1]:.6f} {q[2]:.6f} {q[3]:.6f}">',
             f'      <freejoint name="{oid}_free"/>',
-            f'      <geom name="{oid}_col" type="box" size="{hx_o:.5f} {hy_o:.5f} {hz_o:.5f}" mass="{mass:.5f}" material="{oid}_mat" friction="{mu:.3f} 0.005 0.001"/>',
+            geom_tag,
             "    </body>",
         ])
 
@@ -1227,11 +1330,15 @@ def convert_3dgs_to_pbr_scene(
     scale_factor: float = 1.0,
     scale_evidence: str = "uncalibrated_3dgs",
     align_gravity: bool = True,
+    input_up_axis: str = "auto",
     min_opacity: float = 0.1,
     plane_threshold_m: float = 0.015,
     cluster_voxel_m: float = 0.035,
     min_cluster_points: int = 15,
     mesh_resolution: int = 14,
+    max_object_extent_m: float = 1.6,
+    max_objects: int = 16,
+    workspace_radius_m: float | None = None,
 ) -> dict[str, Any]:
     """Convert a 3DGS scene into editable PBR foreground objects + background + scene_package."""
     if background_mode not in ("hybrid_gs", "pbr_mesh", "both"):
@@ -1255,6 +1362,7 @@ def convert_3dgs_to_pbr_scene(
         distance_threshold=plane_threshold_m,
         align_gravity=align_gravity,
         scale_factor=scale_factor,
+        input_up_axis=input_up_axis,
     )
     fg_items, bg_cloud, decomp_mode = decompose_3dgs(
         aligned_cloud,
@@ -1263,6 +1371,9 @@ def convert_3dgs_to_pbr_scene(
         plane_margin_m=plane_threshold_m,
         cluster_voxel_m=cluster_voxel_m,
         min_cluster_points=min_cluster_points,
+        max_object_extent_m=max_object_extent_m,
+        max_objects=max_objects,
+        workspace_radius_m=workspace_radius_m,
     )
 
     # Build editable PBR foreground objects

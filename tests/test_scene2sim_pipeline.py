@@ -333,4 +333,31 @@ def test_tilted_3dgs_with_back_wall_and_cousin_yaw_export(tmp_path: Path):
     c0_xml = (cousins / "cousin_000" / "scene.xml").read_text(encoding="utf-8")
     c0_usda = (cousins / "cousin_000" / "scene.usda").read_text(encoding="utf-8")
     assert 'quat="' in c0_xml
+    assert 'type="mesh"' in c0_xml
     assert "xformOp:orient" in c0_usda
+
+
+def test_colmap_ydown_auto_detection_and_mujoco_mesh_settle(tmp_path: Path):
+    """COLMAP / OpenCV / .splat scans use -Y as gravity up; auto mode must align to +Z."""
+    pytest.importorskip("mujoco")
+    rng = np.random.default_rng(77)
+    # In COLMAP Y-down coordinates: table sits at y = 0, objects sit at y in [-0.14, -0.02] (above table!)
+    table = np.column_stack([rng.uniform(-0.5, 0.5, 900), rng.normal(0.0, 0.002, 900), rng.uniform(-0.4, 0.4, 900)])
+    o1 = np.column_stack([rng.uniform(-0.22, -0.10, 140), rng.uniform(-0.14, -0.02, 140), rng.uniform(-0.08, 0.04, 140)])
+    o2 = np.column_stack([rng.uniform(0.10, 0.22, 140), rng.uniform(-0.12, -0.02, 140), rng.uniform(0.02, 0.14, 140)])
+    xyz = np.vstack([table, o1, o2])
+    rgb = np.full_like(xyz, 0.55)
+    cloud = GaussianCloud(
+        xyz=xyz, rgb=rgb, opacity=np.full(len(xyz), 0.9),
+        scales=np.full((len(xyz), 3), 0.008),
+        rotations=np.column_stack([np.ones(len(xyz)), np.zeros((len(xyz), 3))]),
+    )
+    ply_p = save_3dgs_ply(tmp_path / "colmap_ydown.ply", cloud)
+    twin = tmp_path / "twin_colmap"
+    res = convert_3dgs_to_pbr_scene(ply_p, twin, input_up_axis="auto", background_mode="hybrid_gs")
+    assert res["foreground_objects"] == 2
+    scene_doc = json.loads((twin / "scene.json").read_text(encoding="utf-8"))
+    assert scene_doc["source"]["support_alignment"]["input_up_axis_detected"] == "-y"
+    rep = verify_scene(twin, run_mujoco=True, settle_seconds=0.4)
+    assert rep["static_passed"] is True
+    assert rep["dynamic_verified"] is True
