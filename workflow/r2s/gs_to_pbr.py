@@ -558,7 +558,15 @@ def align_cloud_to_support_plane(
     xyz = cloud.xyz * float(scale_factor)
     scales = cloud.scales * float(scale_factor)
 
-    up_map = {"z": (0.0, 0.0, 1.0), "y": (0.0, 1.0, 0.0), "-y": (0.0, -1.0, 0.0)}
+    up_map = {
+        "z": (0.0, 0.0, 1.0),
+        "z_up": (0.0, 0.0, 1.0),
+        "y": (0.0, 1.0, 0.0),
+        "y_up": (0.0, 1.0, 0.0),
+        "-y": (0.0, -1.0, 0.0),
+        "y_down": (0.0, -1.0, 0.0),
+        "colmap": (0.0, -1.0, 0.0),
+    }
     if input_up_axis == "auto":
         detected_axis, up_hint = _auto_select_up_hint(xyz, distance_threshold=distance_threshold)
     elif input_up_axis in up_map:

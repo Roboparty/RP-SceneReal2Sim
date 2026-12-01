@@ -47,7 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gs.add_argument("--objects-spec", help="Optional JSON specifying 3D object boxes / categories / material hints")
     p_gs.add_argument("--scale", type=float, default=1.0, help="Metric scale multiplier")
     p_gs.add_argument("--scale-evidence", default="uncalibrated_3dgs")
-    p_gs.add_argument("--input-up-axis", choices=("auto", "z", "y", "-y"), default="auto", help="Input up axis (auto detects COLMAP -y vs Blender/Isaac z)")
+    p_gs.add_argument("--input-up-axis", choices=("auto", "z", "z_up", "y", "y_up", "y_down", "colmap", "-y"), default="auto", help="Input up axis (auto detects COLMAP y_down vs Blender/Isaac z_up)")
     p_gs.add_argument("--no-align-gravity", action="store_true", help="Keep original coordinate orientation")
     p_gs.add_argument("--min-opacity", type=float, default=0.1)
     p_gs.add_argument("--plane-threshold", type=float, default=0.015)
