@@ -12,6 +12,8 @@ Use this skill whenever the user supplies a 3DGS reconstruction and wants intera
 - **Formats**: Standard binary/ASCII `.ply` (`x,y,z, f_dc_0..2, opacity, scale_0..2, rot_0..3`), **PlayCanvas / SuperSplat / InteriorGS quantized `3dgs_compressed.ply`** (`element chunk` + `packed_*`), Antimatter15 `.splat`, `.npz`, and `.json`.
 - **Gravity axes (`--input-up-axis`)**: `auto` (detects COLMAP `y_down` vs Isaac/Blender `z_up`), `colmap` / `y_down`, `y_up`, `z_up`.
 - **Flat-base grounding (default on)**: Projects unobserved undersides of resting objects to a flat horizontal support footprint pinned during smoothing, preventing partial-view tipping under MuJoCo gravity settle (disable via `--no-flat-base`).
+- **High-fidelity surface, UV PBR textures & concave collision**: By default (`--mesh-backend auto`), reconstructs smooth watertight meshes via Gaussian-density Marching Cubes (`--mesh-resolution 36`), unwraps non-overlapping UV charts via `xatlas` (with 6-tile atlas fallback), bakes `512x512` spatially-varying `albedo.png` & `roughness.png` from local 3DGS SH0 Gaussians into `.glb`/`.mtl`/OpenUSD/MuJoCo, and splits concave objects into multi-hull CoACD collision proxies (`group="1"` visual vs `group="3"` collision in MuJoCo; near-convex objects use a fast single convex hull). Disable CoACD via `--no-coacd` or force pure-NumPy voxelizer via `--mesh-backend voxel`.
+- **External high-res asset swap (`scene2sim upgrade-asset`)**: Swap any extracted object with an external `.glb`/`.obj` (e.g. Hunyuan3D / TRELLIS / SAM3D / Blender) auto-aligned to its 3DGS world AABB and support surface with recomputed CoACD hulls.
 
 ## Decomposition Modes
 

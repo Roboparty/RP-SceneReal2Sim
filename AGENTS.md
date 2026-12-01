@@ -30,6 +30,10 @@ scene2sim sim-verify runs/<case>/twin --out runs/<case>/verify.json
 scene2sim refine --base runs/<case>/twin --out runs/<case>/twin_r1 --object obj_01 \
   --patch-json '{"snap_to_support": true}' --reason "Eliminate support gap"
 
+# 4b. Optionally hot-swap a foreground object with an external high-res .glb/.obj (recomputes CoACD)
+scene2sim upgrade-asset --base runs/<case>/twin_r1 --out runs/<case>/twin_r2 --object obj_01 \
+  --mesh highres.glb --reason "Upgrade hero asset"
+
 # 5. Expand frozen Digital Twin into N collision-free Digital Cousins for policy training
 scene2sim cousins --base runs/<case>/twin_r1 --out runs/<case>/cousins --count 10 --seed 20261201
 ```

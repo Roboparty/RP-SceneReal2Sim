@@ -1132,6 +1132,8 @@ def write_obj_mtl(
     *,
     material_name: str | None = None,
     pbr: dict[str, Any] | None = None,
+    albedo_map: str | None = None,
+    roughness_map: str | None = None,
 ) -> tuple[Path, Path | None]:
     """Write Wavefront `.obj` and optional `.mtl` with PBR extensions."""
     obj_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1139,7 +1141,7 @@ def write_obj_mtl(
     lines = ["# Scene2Sim 3DGS-to-PBR mesh"]
     if material_name and pbr:
         mtl_path = obj_path.with_suffix(".mtl")
-        rgba = pbr["baseColorFactor"]
+        rgba = [1.0, 1.0, 1.0, 1.0] if albedo_map else pbr["baseColorFactor"]
         mtl_lines = [
             f"newmtl {material_name}",
             f"Kd {rgba[0]:.4f} {rgba[1]:.4f} {rgba[2]:.4f}",
@@ -1148,6 +1150,10 @@ def write_obj_mtl(
             f"Ni {pbr.get('ior', 1.46):.3f}",
             "d 1.0",
         ]
+        if albedo_map:
+            mtl_lines.append(f"map_Kd {albedo_map}")
+        if roughness_map:
+            mtl_lines.append(f"map_Pr {roughness_map}")
         mtl_path.write_text("\n".join(mtl_lines) + "\n", encoding="utf-8")
         lines.append(f"mtllib {mtl_path.name}")
         lines.append(f"usemtl {material_name}")
@@ -1305,8 +1311,33 @@ def write_scene_usda(scene_doc: dict[str, Any], out_dir: Path) -> Path:
         '    def Scope "Looks" {',
     ]
 
-    def _mat_block(mat_id: str, pbr: dict[str, Any]) -> list[str]:
+    def _mat_block(mat_id: str, pbr: dict[str, Any], albedo_rel: str | None = None) -> list[str]:
         c = pbr["baseColorFactor"]
+        if albedo_rel:
+            return [
+                f'        def Material "{mat_id}" {{',
+                f'            token outputs:surface.connect = </World/Looks/{mat_id}/PreviewSurface.outputs:surface>',
+                '            def Shader "PreviewSurface" {',
+                '                uniform token info:id = "UsdPreviewSurface"',
+                f'                color3f inputs:diffuseColor.connect = </World/Looks/{mat_id}/AlbedoTex.outputs:rgb>',
+                f"                float inputs:metallic = {pbr['metallicFactor']:.4f}",
+                f"                float inputs:roughness = {pbr['roughnessFactor']:.4f}",
+                f"                float inputs:ior = {pbr.get('ior', 1.46):.3f}",
+                "                token outputs:surface",
+                "            }",
+                '            def Shader "AlbedoTex" {',
+                '                uniform token info:id = "UsdUVTexture"',
+                f'                asset inputs:file = @./{albedo_rel}@',
+                '                float2 inputs:st.connect = </World/Looks/' + mat_id + '/PrimvarReader.outputs:result>',
+                "                float3 outputs:rgb",
+                "            }",
+                '            def Shader "PrimvarReader" {',
+                '                uniform token info:id = "UsdPrimvarReader_float2"',
+                '                token inputs:varname = "st"',
+                "                float2 outputs:result",
+                "            }",
+                "        }",
+            ]
         return [
             f'        def Material "{mat_id}" {{',
             f'            token outputs:surface.connect = </World/Looks/{mat_id}/PreviewSurface.outputs:surface>',
@@ -1324,7 +1355,8 @@ def write_scene_usda(scene_doc: dict[str, Any], out_dir: Path) -> Path:
     bg_pbr = scene_doc["background"]["support_pbr"]
     lines.extend(_mat_block("bg_support_mat", bg_pbr))
     for obj in scene_doc["objects"]:
-        lines.extend(_mat_block(f"{obj['id']}_mat", obj["pbr"]))
+        albedo_rel = obj.get("assets", {}).get("albedo_png")
+        lines.extend(_mat_block(f"{obj['id']}_mat", obj["pbr"], albedo_rel=albedo_rel))
     lines.append("    }")
 
     # Background group
@@ -1414,26 +1446,51 @@ def write_scene_mjcf(scene_doc: dict[str, Any], out_dir: Path) -> Path:
         hx_o, hy_o, hz_o = max(0.005, 0.5 * dims[0]), max(0.005, 0.5 * dims[1]), max(0.005, 0.5 * dims[2])
         mass = max(0.01, float(obj["physics"]["mass_kg"]))
         mu = float(obj["pbr"].get("static_friction", 0.5))
-        mesh_rel = obj["assets"]["obj"]
-        asset_lines.append(
-            f'    <material name="{oid}_mat" rgba="{c[0]:.4f} {c[1]:.4f} {c[2]:.4f} 1" roughness="{rough:.4f}" specular="{max(0.05, 1.0 - rough):.3f}"/>'
-        )
-        use_mesh = bool(mesh_rel) and (out_dir / mesh_rel).is_file() and min(dims) >= 0.008
-        if use_mesh:
-            asset_lines.append(f'    <mesh name="{oid}_mesh" file="{mesh_rel}"/>')
-            geom_tag = (
-                f'      <geom name="{oid}_col" type="mesh" mesh="{oid}_mesh" mass="{mass:.5f}" '
-                f'material="{oid}_mat" friction="{mu:.3f} 0.005 0.001"/>'
+        assets = obj.get("assets", {})
+        mesh_rel = assets.get("obj")
+        albedo_rel = assets.get("albedo_png")
+        hulls_rel = [h for h in (assets.get("collision_hulls") or []) if (out_dir / h).is_file()]
+
+        # Bind spatially-varying baked UV albedo texture when available!
+        if albedo_rel and (out_dir / albedo_rel).is_file():
+            asset_lines.append(f'    <texture name="{oid}_tex" type="2d" file="{albedo_rel}"/>')
+            asset_lines.append(
+                f'    <material name="{oid}_mat" texture="{oid}_tex" rgba="1 1 1 1" roughness="{rough:.4f}" specular="{max(0.05, 1.0 - rough):.3f}"/>'
             )
         else:
-            geom_tag = (
-                f'      <geom name="{oid}_col" type="box" size="{hx_o:.5f} {hy_o:.5f} {hz_o:.5f}" '
-                f'mass="{mass:.5f}" material="{oid}_mat" friction="{mu:.3f} 0.005 0.001"/>'
+            asset_lines.append(
+                f'    <material name="{oid}_mat" rgba="{c[0]:.4f} {c[1]:.4f} {c[2]:.4f} 1" roughness="{rough:.4f}" specular="{max(0.05, 1.0 - rough):.3f}"/>'
             )
+
+        use_mesh = bool(mesh_rel) and (out_dir / mesh_rel).is_file() and min(dims) >= 0.008
+        geom_lines: list[str] = []
+        if use_mesh and hulls_rel:
+            # Visual/Collision split: full smooth textured visual mesh + CoACD concave multi-hull collision!
+            asset_lines.append(f'    <mesh name="{oid}_mesh" file="{mesh_rel}"/>')
+            geom_lines.append(
+                f'      <geom name="{oid}_vis" type="mesh" mesh="{oid}_mesh" material="{oid}_mat" contype="0" conaffinity="0" group="1"/>'
+            )
+            mass_each = max(0.002, mass / float(len(hulls_rel)))
+            for hi, h_rel in enumerate(hulls_rel):
+                h_name = f"{oid}_hull_{hi:02d}"
+                asset_lines.append(f'    <mesh name="{h_name}" file="{h_rel}"/>')
+                geom_lines.append(
+                    f'      <geom name="{oid}_col_{hi:02d}" type="mesh" mesh="{h_name}" mass="{mass_each:.5f}" friction="{mu:.3f} 0.005 0.001" group="3" rgba="0.8 0.2 0.2 0"/>'
+                )
+        elif use_mesh:
+            asset_lines.append(f'    <mesh name="{oid}_mesh" file="{mesh_rel}"/>')
+            geom_lines.append(
+                f'      <geom name="{oid}_col" type="mesh" mesh="{oid}_mesh" mass="{mass:.5f}" material="{oid}_mat" friction="{mu:.3f} 0.005 0.001"/>'
+            )
+        else:
+            geom_lines.append(
+                f'      <geom name="{oid}_col" type="box" size="{hx_o:.5f} {hy_o:.5f} {hz_o:.5f}" mass="{mass:.5f}" material="{oid}_mat" friction="{mu:.3f} 0.005 0.001"/>'
+            )
+
         body_lines.extend([
             f'    <body name="{oid}" pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}" quat="{q[0]:.6f} {q[1]:.6f} {q[2]:.6f} {q[3]:.6f}">',
             f'      <freejoint name="{oid}_free"/>',
-            geom_tag,
+            *geom_lines,
             "    </body>",
         ])
 
@@ -1555,7 +1612,12 @@ def convert_3dgs_to_pbr_scene(
     plane_threshold_m: float = 0.015,
     cluster_voxel_m: float = 0.035,
     min_cluster_points: int = 15,
-    mesh_resolution: int = 14,
+    mesh_resolution: int = 36,
+    mesh_backend: str = "auto",
+    texture_size: int = 512,
+    use_coacd: bool = True,
+    coacd_threshold: float = 0.05,
+    coacd_max_hulls: int = 12,
     max_object_extent_m: float = 1.6,
     max_objects: int = 16,
     workspace_radius_m: float | None = None,
@@ -1621,22 +1683,95 @@ def convert_3dgs_to_pbr_scene(
 
         # Center mesh in object local frame; complete unobserved flat base for resting objects
         local_xyz = ocloud.xyz - center
-        verts, normals, uvs, faces = _voxelize_to_surface_mesh(
-            local_xyz,
-            resolution=mesh_resolution,
-            ground_flat_base=bool(ground_flat_base and snapped_to_support),
-        )
-        obj_path, mtl_path = write_obj_mtl(
-            obj_dir / f"{oid}.obj", verts, normals, uvs, faces, material_name=f"{oid}_mat", pbr=pbr
-        )
-        glb_path = write_glb_pbr(obj_dir / f"{oid}.glb", verts, normals, uvs, faces, pbr, name=oid)
+        mesh_used = "voxel_fallback"
+        baked_maps: dict[str, str] = {}
+        collision_hulls_rel: list[str] = []
+        collision_backend = "single_hull"
 
-        # Collision proxy (tight local box)
+        use_smooth = mesh_backend in ("auto", "marching_cubes")
+        if use_smooth:
+            try:
+                from .mesh_pbr import (
+                    bake_pbr_uv_textures,
+                    decompose_collision_coacd,
+                    reconstruct_smooth_surface,
+                    transfer_3dgs_pbr_to_vertices,
+                    unwrap_uv_atlas,
+                    write_glb_pbr_textured,
+                )
+
+                raw_v, raw_n, raw_f, mesh_used = reconstruct_smooth_surface(
+                    local_xyz,
+                    ocloud.opacity,
+                    resolution=mesh_resolution,
+                    ground_flat_base=bool(ground_flat_base and snapped_to_support),
+                )
+                v_rgb, v_rough = transfer_3dgs_pbr_to_vertices(
+                    raw_v, local_xyz, ocloud.rgb, ocloud.opacity,
+                    base_roughness=float(pbr["roughnessFactor"]),
+                )
+                verts, normals, uvs, faces, u_rgb, u_rough = unwrap_uv_atlas(
+                    raw_v, raw_n, raw_f, v_rgb, v_rough
+                )
+                baked_maps = bake_pbr_uv_textures(
+                    obj_dir, uvs, faces, u_rgb, u_rough,
+                    tex_size=texture_size,
+                    fallback_rgb=tuple(pbr["baseColorFactor"][:3]),
+                    fallback_rough=float(pbr["roughnessFactor"]),
+                )
+                if use_coacd:
+                    col_v, col_f = raw_v, raw_f
+                    if len(raw_f) > 3500:
+                        col_v, _, col_f, _ = reconstruct_smooth_surface(
+                            local_xyz,
+                            ocloud.opacity,
+                            resolution=min(mesh_resolution, 18),
+                            ground_flat_base=bool(ground_flat_base and snapped_to_support),
+                        )
+                    hulls, collision_backend = decompose_collision_coacd(
+                        col_v, col_f,
+                        threshold=coacd_threshold,
+                        max_convex_hull=coacd_max_hulls,
+                    )
+                    if hulls:
+                        col_dir = obj_dir / "collision"
+                        col_dir.mkdir(parents=True, exist_ok=True)
+                        for hi, (hv, hf) in enumerate(hulls):
+                            hn = np.zeros_like(hv)
+                            huv = np.zeros((len(hv), 2), dtype=np.float64)
+                            hp, _ = write_obj_mtl(col_dir / f"hull_{hi:02d}.obj", hv, hn, huv, hf)
+                            collision_hulls_rel.append(hp.relative_to(out).as_posix())
+                albedo_png = obj_dir / baked_maps["albedo"] if "albedo" in baked_maps else None
+                obj_path, mtl_path = write_obj_mtl(
+                    obj_dir / f"{oid}.obj", verts, normals, uvs, faces,
+                    material_name=f"{oid}_mat", pbr=pbr,
+                    albedo_map=baked_maps.get("albedo"),
+                    roughness_map=baked_maps.get("roughness"),
+                )
+                glb_path = write_glb_pbr_textured(
+                    obj_dir / f"{oid}.glb", verts, normals, uvs, faces, pbr,
+                    albedo_png_path=albedo_png, name=oid,
+                )
+            except Exception:
+                use_smooth = False
+
+        if not use_smooth:
+            verts, normals, uvs, faces = _voxelize_to_surface_mesh(
+                local_xyz,
+                resolution=min(mesh_resolution, 24),
+                ground_flat_base=bool(ground_flat_base and snapped_to_support),
+            )
+            obj_path, mtl_path = write_obj_mtl(
+                obj_dir / f"{oid}.obj", verts, normals, uvs, faces, material_name=f"{oid}_mat", pbr=pbr
+            )
+            glb_path = write_glb_pbr(obj_dir / f"{oid}.glb", verts, normals, uvs, faces, pbr, name=oid)
+            baked_maps = _maybe_bake_pbr_maps(obj_dir, pbr)
+
+        # Coarse box proxy kept for fast AABB inspection
         c_verts, c_norms, c_uvs, c_faces = _box_mesh(-0.5 * dims, 0.5 * dims)
         col_path, _ = write_obj_mtl(obj_dir / f"{oid}_collision.obj", c_verts, c_norms, c_uvs, c_faces)
-        baked_maps = _maybe_bake_pbr_maps(obj_dir, pbr)
 
-        pbr_record = dict(pbr, maps=baked_maps)
+        pbr_record = dict(pbr, maps=baked_maps, spatially_varying=bool(use_smooth and "albedo" in baked_maps))
         pbr_json = obj_dir / f"{oid}_pbr.json"
         pbr_json.write_text(json.dumps(pbr_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -1677,6 +1812,11 @@ def convert_3dgs_to_pbr_scene(
                 "obj": obj_path.relative_to(out).as_posix(),
                 "mtl": mtl_path.relative_to(out).as_posix() if mtl_path else None,
                 "collision_obj": col_path.relative_to(out).as_posix(),
+                "collision_hulls": collision_hulls_rel,
+                "collision_backend": collision_backend,
+                "mesh_backend": mesh_used,
+                "albedo_png": (obj_dir / baked_maps["albedo"]).relative_to(out).as_posix() if "albedo" in baked_maps else None,
+                "roughness_png": (obj_dir / baked_maps["roughness"]).relative_to(out).as_posix() if "roughness" in baked_maps else None,
                 "pbr_json": pbr_json.relative_to(out).as_posix(),
             },
         }

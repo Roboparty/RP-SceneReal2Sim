@@ -9,7 +9,7 @@ from pathlib import Path
 from .cousins import generate_digital_cousins
 from .gs_to_pbr import convert_3dgs_to_pbr_scene
 from .inputs_adapter import SUPPORTED_MODALITIES, freeze_input_manifest, validate_input_manifest
-from .scene_refine import apply_object_refinement
+from .scene_refine import apply_object_refinement, upgrade_object_asset
 from .sim_verify import verify_scene
 
 
@@ -53,7 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_gs.add_argument("--plane-threshold", type=float, default=0.015)
     p_gs.add_argument("--cluster-voxel", type=float, default=0.035)
     p_gs.add_argument("--min-cluster-points", type=int, default=15)
-    p_gs.add_argument("--mesh-resolution", type=int, default=14)
+    p_gs.add_argument("--mesh-resolution", type=int, default=36)
+    p_gs.add_argument("--mesh-backend", choices=("auto", "marching_cubes", "voxel"), default="auto")
+    p_gs.add_argument("--texture-size", type=int, default=512, help="Baked PBR UV atlas resolution (e.g. 512 or 1024)")
+    p_gs.add_argument("--no-coacd", action="store_true", help="Disable CoACD concave convex decomposition")
+    p_gs.add_argument("--coacd-threshold", type=float, default=0.05)
+    p_gs.add_argument("--coacd-max-hulls", type=int, default=12)
     p_gs.add_argument("--max-object-extent", type=float, default=1.6)
     p_gs.add_argument("--max-objects", type=int, default=16)
     p_gs.add_argument("--workspace-radius", type=float, help="Optional XY radius around support center for foreground extraction")
@@ -88,6 +93,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--patch-json", required=True, help="JSON string or path to patch JSON file")
     p_rf.add_argument("--base-sha256", help="Optional expected SHA-256 of base scene.json")
     p_rf.add_argument("--reason", default="")
+
+    # 5b. upgrade-asset (swap coarse object with external high-res .glb/.obj + CoACD)
+    p_ua = sub.add_parser("upgrade-asset", help="Replace a foreground object with an external high-res .glb/.obj (Hunyuan3D/TRELLIS/CAD) + CoACD")
+    p_ua.add_argument("--base", required=True)
+    p_ua.add_argument("--out", required=True)
+    p_ua.add_argument("--object", required=True)
+    p_ua.add_argument("--mesh", required=True, help="External .glb or .obj mesh file")
+    p_ua.add_argument("--no-coacd", action="store_true")
+    p_ua.add_argument("--coacd-threshold", type=float, default=0.05)
+    p_ua.add_argument("--coacd-max-hulls", type=int, default=12)
+    p_ua.add_argument("--reason", default="")
 
     # 6. workcell & export-package (pass-through to existing deterministic modules)
     p_wc = sub.add_parser("workcell", help="Deterministic workcell reconstruction from measurements & targets")
@@ -145,6 +161,11 @@ def main(argv: list[str] | None = None) -> int:
             cluster_voxel_m=ns.cluster_voxel,
             min_cluster_points=ns.min_cluster_points,
             mesh_resolution=ns.mesh_resolution,
+            mesh_backend=ns.mesh_backend,
+            texture_size=ns.texture_size,
+            use_coacd=not ns.no_coacd,
+            coacd_threshold=ns.coacd_threshold,
+            coacd_max_hulls=ns.coacd_max_hulls,
             max_object_extent_m=ns.max_object_extent,
             max_objects=ns.max_objects,
             workspace_radius_m=ns.workspace_radius,
@@ -190,6 +211,20 @@ def main(argv: list[str] | None = None) -> int:
             object_id=ns.object,
             patch=patch,
             expected_base_sha256=ns.base_sha256,
+            reason=ns.reason,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    if ns.command == "upgrade-asset":
+        result = upgrade_object_asset(
+            ns.base,
+            ns.out,
+            object_id=ns.object,
+            mesh_path=ns.mesh,
+            use_coacd=not ns.no_coacd,
+            coacd_threshold=ns.coacd_threshold,
+            coacd_max_hulls=ns.coacd_max_hulls,
             reason=ns.reason,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))

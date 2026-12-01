@@ -488,3 +488,107 @@ def test_flat_base_grounding_prevents_tall_partial_scan_tipping(tmp_path: Path):
     assert rep["static_passed"] is True
     assert rep["dynamic_verified"] is True
     assert rep["checks"]["mujoco_settle"]["max_displacement_m"] < 0.01
+
+
+def test_highres_marching_cubes_uv_pbr_texture_and_coacd_concave_bowl(tmp_path: Path):
+    """End-to-end proof of:
+      1. Smooth Marching Cubes surface reconstruction
+      2. Spatially-varying UV-baked PBR albedo.png (red exterior + blue interior!) embedded in GLB & MJCF
+      3. CoACD concave multi-hull decomposition letting a dropped ball rest INSIDE a hollow bowl in MuJoCo!
+    """
+    mujoco = pytest.importorskip("mujoco")
+    pytest.importorskip("coacd")
+    pytest.importorskip("skimage")
+    from PIL import Image
+
+    rng = np.random.default_rng(2026)
+    table = np.column_stack([rng.uniform(-0.5, 0.5, 800), rng.uniform(-0.4, 0.4, 800), rng.normal(0.0, 0.002, 800)])
+    t_rgb = np.full((800, 3), [0.55, 0.42, 0.28])
+
+    # Hollow open bowl: bottom disk (z=0.02..0.04, r<=0.11) + cylindrical wall (z=0.02..0.14, r in [0.09, 0.11])
+    # Exterior (r > 0.10) is RED; interior cavity (r <= 0.10) is BLUE!
+    n_base = 400
+    ang = rng.uniform(0, 2 * np.pi, n_base)
+    rad = np.sqrt(rng.uniform(0, 0.11 ** 2, n_base))
+    b_xyz = np.column_stack([rad * np.cos(ang), rad * np.sin(ang), rng.uniform(0.02, 0.042, n_base)])
+    b_rgb = np.full((n_base, 3), [0.10, 0.25, 0.90])  # blue interior floor
+
+    n_wall = 1200
+    ang_w = rng.uniform(0, 2 * np.pi, n_wall)
+    rad_w = rng.uniform(0.088, 0.115, n_wall)
+    w_xyz = np.column_stack([rad_w * np.cos(ang_w), rad_w * np.sin(ang_w), rng.uniform(0.02, 0.14, n_wall)])
+    w_rgb = np.where((rad_w > 0.101)[:, None], np.array([0.90, 0.12, 0.12]), np.array([0.10, 0.25, 0.90]))
+
+    xyz = np.vstack([table, b_xyz, w_xyz])
+    rgb = np.vstack([t_rgb, b_rgb, w_rgb])
+    cloud = GaussianCloud(
+        xyz=xyz, rgb=rgb, opacity=np.full(len(xyz), 0.95),
+        scales=np.full((len(xyz), 3), 0.006),
+        rotations=np.column_stack([np.ones(len(xyz)), np.zeros((len(xyz), 3))]),
+    )
+    ply_p = save_3dgs_ply(tmp_path / "hollow_bowl.ply", cloud)
+    twin = tmp_path / "twin_bowl"
+    res = convert_3dgs_to_pbr_scene(
+        ply_p, twin, background_mode="hybrid_gs",
+        mesh_backend="marching_cubes", mesh_resolution=36, texture_size=256,
+        use_coacd=True, coacd_threshold=0.04, coacd_max_hulls=12,
+        ground_flat_base=False,
+    )
+    assert res["foreground_objects"] == 1
+    doc = json.loads((twin / "scene.json").read_text(encoding="utf-8"))
+    obj = doc["objects"][0]
+    assert obj["assets"]["mesh_backend"] == "marching_cubes_gaussian_density"
+    assert obj["assets"]["collision_backend"] == "coacd"
+    assert len(obj["assets"]["collision_hulls"]) >= 2
+
+    # Verify spatially-varying albedo texture contains BOTH red and blue regions
+    albedo_im = np.asarray(Image.open(twin / obj["assets"]["albedo_png"]), dtype=np.float32) / 255.0
+    has_red = bool(np.any((albedo_im[:, :, 0] > 0.65) & (albedo_im[:, :, 2] < 0.35)))
+    has_blue = bool(np.any((albedo_im[:, :, 2] > 0.65) & (albedo_im[:, :, 0] < 0.35)))
+    assert has_red and has_blue, "Baked UV albedo texture must capture spatially-varying red+blue colors"
+
+    # Verify MJCF binds texture & splits visual/collision hulls, AND drop a ball INTO the hollow bowl!
+    xml_text = (twin / "scene.xml").read_text(encoding="utf-8")
+    assert "<texture " in xml_text and "_hull_00" in xml_text
+    # Inject a 2cm radius probe ball above the bowl cavity and step MuJoCo
+    bx, by, bz = obj["pose"]["position"]
+    rim_z = obj["bounds_world_max"][2]
+    ball_xml = xml_text.replace(
+        "  </worldbody>",
+        f'    <body name="probe_ball" pos="{bx:.4f} {by:.4f} {rim_z + 0.06:.4f}"><freejoint/><geom type="sphere" size="0.02" mass="0.05"/></body>\n  </worldbody>',
+    )
+    probe_xml = twin / "scene_probe.xml"
+    probe_xml.write_text(ball_xml, encoding="utf-8")
+    model = mujoco.MjModel.from_xml_path(str(probe_xml))
+    data = mujoco.MjData(model)
+    for _ in range(400):
+        mujoco.mj_step(model, data)
+    ball_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "probe_ball")
+    final_ball_z = float(data.xpos[ball_id, 2])
+    # A sealed convex hull would keep the ball on top of rim_z (~0.14); CoACD lets it settle INSIDE (< rim_z - 0.03)!
+    assert final_ball_z < rim_z - 0.03, f"Ball did not enter concave bowl cavity: final_z={final_ball_z}, rim_z={rim_z}"
+
+
+def test_upgrade_object_asset_cli(tmp_path: Path):
+    pytest.importorskip("trimesh")
+    import trimesh
+    cloud = _make_synthetic_tabletop_3dgs()
+    ply_p = save_3dgs_ply(tmp_path / "base.ply", cloud)
+    twin = tmp_path / "twin"
+    convert_3dgs_to_pbr_scene(ply_p, twin, background_mode="hybrid_gs", mesh_backend="voxel", use_coacd=False)
+
+    ext_mesh = tmp_path / "custom_mug.obj"
+    trimesh.creation.cylinder(radius=0.05, height=0.12, sections=24).export(ext_mesh)
+
+    up_dir = tmp_path / "twin_upgraded"
+    rc = cli_main([
+        "upgrade-asset", "--base", str(twin), "--out", str(up_dir),
+        "--object", "obj_01", "--mesh", str(ext_mesh),
+        "--reason", "Swap coarse voxel with smooth cylinder asset",
+    ])
+    assert rc == 0
+    rep = verify_scene(up_dir, run_mujoco=False)
+    assert rep["static_passed"] is True
+    doc = json.loads((up_dir / "scene.json").read_text(encoding="utf-8"))
+    obj = next(o for o in doc["objects"] if o["id"] == "obj_01")
+    assert "external_asset(custom_mug.obj)" in obj["assets"]["mesh_backend"]

@@ -13,9 +13,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+highres = [
+    "scipy>=1.10",
+    "scikit-image>=0.22",
+    "trimesh>=4",
+    "coacd>=1.0",
+    "xatlas>=0.0.9",
+]
 full = [
     "opencv-contrib-python-headless>=4.10,<5",
     "scipy>=1.10",
+    "scikit-image>=0.22",
+    "trimesh>=4",
+    "coacd>=1.0",
+    "xatlas>=0.0.9",
     "mujoco>=3.2",
     "usd-core>=24.11",
     "PyYAML>=6",

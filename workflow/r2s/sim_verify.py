@@ -252,16 +252,20 @@ def verify_scene(
                 "suggested_fix": f"Assign a positive finite mass_kg to {obj['id']}.",
             })
         for asset_key, rel in obj.get("assets", {}).items():
-            if rel and not (root / rel).is_file():
-                asset_errors += 1
-                issues.append({
-                    "object_id": obj["id"],
-                    "stage": "geometry",
-                    "severity": "error",
-                    "check": "asset_exists",
-                    "metric": {"asset": asset_key, "path": rel},
-                    "suggested_fix": f"Regenerate missing asset {rel} for {obj['id']}.",
-                })
+            if asset_key in ("collision_backend", "mesh_backend"):
+                continue
+            paths_to_check = rel if isinstance(rel, list) else ([rel] if rel else [])
+            for rpath in paths_to_check:
+                if not (root / rpath).is_file():
+                    asset_errors += 1
+                    issues.append({
+                        "object_id": obj["id"],
+                        "stage": "geometry",
+                        "severity": "error",
+                        "check": "asset_exists",
+                        "metric": {"asset": asset_key, "path": rpath},
+                        "suggested_fix": f"Regenerate missing asset {rpath} for {obj['id']}.",
+                    })
     checks["pbr_and_assets"] = {"passed": asset_errors == 0, "violations": asset_errors}
 
     # 4. Manifest SHA-256 integrity check

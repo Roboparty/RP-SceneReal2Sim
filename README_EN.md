@@ -30,7 +30,8 @@ Every input is frozen first into an immutable `input_manifest.json` with per-fil
 
 ### 2. Direct 3DGS → Editable PBR Objects + Clean Background (`scene2sim from-3dgs`)
 
-- **Editable PBR Foreground Objects**: Automatically cleans transparent floaters/outliers, fits and aligns the dominant support plane to `+Z` (`z = 0`) via RANSAC, and decomposes foreground objects via **automatic 3D voxel clustering**, **explicit 3D bounding boxes (`--objects-spec`)**, or **per-Gaussian semantic/instance labels**. Each object is exported as a watertight glTF 2.0 `.glb` (embedded `pbrMetallicRoughness`), `.obj`/`.mtl`, convex/box collision proxy, `*_pbr.json` (with optional baked PNG albedo/roughness maps), and inertial priors (explicitly tagged `assumed`).
+- **High-Fidelity Editable PBR Foreground Objects**: Automatically cleans floaters/outliers, aligns the dominant support plane to `+Z` (`z = 0`) via RANSAC, and decomposes foreground objects via **automatic 3D voxel clustering**, **explicit 3D bounding boxes / InteriorGS `labels.json` (`--objects-spec`)**, or **per-Gaussian semantic/instance labels**. Each object is reconstructed via **Gaussian-density Marching Cubes** (with flat-base completion and pure-NumPy voxel fallback), unwrapped with **`xatlas`** (bijective non-overlapping UV charts), baked into **512×512 spatially-varying `albedo.png` & `roughness.png`** from local 3DGS SH0 Gaussians, and split into **textured visual mesh (`group="1"`) + CoACD concave multi-hull collision proxies (`group="3"`)** across glTF 2.0 `.glb`, `.obj`/`.mtl`, OpenUSD `UsdUVTexture`, and MuJoCo MJCF.
+- **External High-Res Asset Hot-Swap (`scene2sim upgrade-asset`)**: Replace any foreground object with an external `.glb`/`.obj` (Hunyuan3D / TRELLIS / SAM3D / Blender), automatically scaled and aligned to the original 3DGS world AABB and support surface with fresh CoACD hulls.
 - **Clean Background (`--background-mode`)**:
   - `hybrid_gs` (default): Exports an **excised background-only 3DGS (`background/background.ply`)** with foreground Gaussians removed (no ghost splats when objects move) **plus** a static PBR support-surface collision mesh (`background_support.obj/.glb`).
   - `pbr_mesh`: Bakes support surface and backdrop shell into watertight PBR `.glb`/`.obj` meshes with upper-hemisphere SH0 environment lighting estimate (`lighting_estimate.json`).
@@ -58,27 +59,42 @@ Aligned with modern 2026 agentic Real2Sim workflows (Real2Worlds2Real, WorldMirr
 ## Quickstart
 
 ```bash
-pip install -e ./workflow                 # Core CPU dependencies (NumPy + Pillow)
-pip install -e './workflow[full,dev]'     # Full stack (MuJoCo, OpenUSD, OpenCV, SciPy, Pytest)
+pip install -e ./workflow                 # Core CPU dependencies (NumPy + Pillow, pure-NumPy voxel fallback)
+pip install -e './workflow[highres]'      # High-fidelity path (Marching Cubes + xatlas UV + CoACD)
+pip install -e './workflow[full,dev]'     # Full stack (High-res + MuJoCo, OpenUSD, OpenCV, Pytest)
 ```
 
 ```bash
 # 1. Freeze input provenance
 scene2sim ingest --inputs capture.ply --out runs/demo/input_manifest.json
 
-# 2. Decompose 3DGS -> editable PBR objects + excised 3DGS/PBR background
+# 2. Decompose 3DGS -> smooth UV-textured PBR objects + CoACD collision + excised background
 scene2sim from-3dgs --input capture.ply --out runs/demo/twin --background-mode hybrid_gs
 
-# 3. Verify static geometry, support contact, PBR, manifest, and optional MuJoCo settle
+# 3. Verify static geometry, support contact, PBR, manifest, and MuJoCo gravity settle
 scene2sim sim-verify runs/demo/twin --out runs/demo/verify.json
 
-# 4. Isolated single-domain refinement
+# 4. Isolated single-domain refinement (or hot-swap an external high-res mesh via upgrade-asset)
 scene2sim refine --base runs/demo/twin --out runs/demo/twin_r1 --object obj_01 \
   --patch-json '{"snap_to_support": true}' --reason "Eliminate support gap"
+scene2sim upgrade-asset --base runs/demo/twin_r1 --out runs/demo/twin_r2 --object obj_01 \
+  --mesh highres_asset.glb --reason "Swap with external high-res mesh"
 
 # 5. Expand Digital Twin into 10 collision-free Digital Cousins
 scene2sim cousins --base runs/demo/twin_r1 --out runs/demo/cousins --count 10 --seed 20261201
 ```
+
+### Real-World Open 3DGS Benchmark (Mip-NeRF 360, MuJoCo 4.0.1)
+
+Measured across 5 open million-splat 3DGS scans (`--scale 0.35 --input-up-axis colmap`, smooth Marching Cubes + `xatlas` 512×512 PBR baking + CoACD concave collision + flat-base grounding):
+
+| Scene | Time | Objects | Visual Tris | Collision Hulls | Static | MuJoCo Settle Disp | Cousins |
+|---|---:|---:|---:|---:|:---:|---:|:---:|
+| `bonsai-7k-mini.splat` | 4.54 s | 1 | 11,726 | 12 | PASS | 0.00 mm | 3/3 |
+| `counter-7k.splat` | 5.76 s | 4 | 17,903 | 21 | PASS | 0.07 mm | 3/3 |
+| `kitchen-7k.splat` | 10.04 s | 7 | 38,682 | 37 | PASS | 2.70 mm | 3/3 |
+| `room-7k.splat` | 10.18 s | 8 | 49,244 | 24 | PASS | 0.92 mm | 3/3 |
+| `counter.ply` (243 MB) | 12.27 s | 8 | 39,292 | 70 | PASS | 0.04 mm | 3/3 |
 
 ---
 

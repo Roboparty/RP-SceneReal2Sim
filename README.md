@@ -46,7 +46,11 @@ flowchart LR
   VER -->|验证通过| COU["scene2sim cousins\nDigital Twin → N 个无穿模 Digital Cousins"]
 ```
 
-- **前景 PBR 物体**：对每个分离出的前景物体自动生成水密表面网格（规范 glTF 2.0 `.glb` + `.obj`/`.mtl`）、碰撞代理（`*_collision.obj`）、基于 SH0 去高光中位数与材质先验估算的 PBR 参数（`baseColorFactor` / `roughnessFactor` / `metallicFactor` / `ior` / 可选烘焙贴图）以及质量/摩擦先验（显式标注 `assumed`）。
+- **前景 PBR 物体（高保真平滑网格 + 空间变化 PBR 贴图 + CoACD 凹体碰撞）**：
+  - **平滑表面重建**：高斯密度场 Marching Cubes 重建水密平滑网格（带平底支撑补全防止局部视角扫描倾倒；无高阶依赖时自动回退纯 NumPy 体素网格）。
+  - **空间变化 UV PBR 贴图烘焙**：基于 `xatlas` 无自交 UV 展开（自动回退六面盒图集）与 `cKDTree` 不透明度加权色度迁移，从 3DGS SH0 烘焙 `512×512` `albedo.png` 与 `roughness.png`，同步写入内嵌贴图的 glTF 2.0 `.glb`、`.obj`/`.mtl`、OpenUSD `UsdUVTexture` 与 MuJoCo `<texture type="2d">`。
+  - **CoACD 凹体多凸包碰撞（视觉/碰撞分离）**：近凸物体自动走单凸包快速通道，凹体（空心碗、杯柄、复杂玩具/盆栽）自动走 CoACD 分解为多凸包碰撞代理（MuJoCo 中 `group="1"` 为带贴图平滑视觉网格，`group="3"` 为多凸包碰撞体）。
+  - **外部高精度资产热替换（`scene2sim upgrade-asset`）**：支持将任意前景物体一键替换为 Hunyuan3D / TRELLIS / SAM3D / Blender 导出的高精度 `.glb`/`.obj`，自动按原 3DGS 世界 AABB 与支撑面缩放对齐，并重算 CoACD 碰撞与重导出 USD/MJCF/manifest。
 - **干净背景（3 种模式）**：
   - `hybrid_gs`（默认）：剔除前景高斯点后的**纯背景 3DGS**（`background/background.ply`，移动物体无背景重影）+ 静态 PBR 支撑面碰撞网格（`background_support.obj/.glb`）；
   - `pbr_mesh`：全量烘焙为水密 PBR 支撑面与背景壳体网格 + 上半球 SH0 环境光照估算（`lighting_estimate.json`）；
@@ -76,23 +80,24 @@ flowchart LR
 ### 安装
 
 ```bash
-pip install -e ./workflow                  # 核心 CPU 依赖（NumPy + Pillow），支持 3DGS->PBR / Cousins / 静态验证
-pip install -e './workflow[full,dev]'      # 完整依赖（含 MuJoCo / OpenUSD / OpenCV / SciPy / Pytest）
+pip install -e ./workflow                     # 核心 CPU 依赖（NumPy + Pillow），纯 NumPy 体素回退路径
+pip install -e './workflow[highres]'          # 高保真路径（Marching Cubes + xatlas UV + CoACD 凹体碰撞）
+pip install -e './workflow[full,dev]'         # 完整依赖（高保真 + MuJoCo / OpenUSD / OpenCV / Pytest）
 ```
 
-### 1）3DGS 直接输出 PBR 物体 + 背景，并完成验收与 Cousins 扩增
+### 1）3DGS 直接输出 PBR 物体 + 背景，并完成验收、资产替换与 Cousins 扩增
 
 ```bash
 # 1. 冻结输入（记录 SHA-256、点数与尺度证据）
 scene2sim ingest --inputs capture.ply --out runs/demo/input_manifest.json
 
-# 2. 拆分为可编辑 PBR 物体 + 纯背景 3DGS + 支撑面碰撞（输出 .glb / .obj / .usda / scene.xml / manifest.json）
+# 2. 拆分为高保真 PBR 物体（平滑网格 + 512x512 UV PBR 贴图 + CoACD 凹体碰撞）+ 纯背景 3DGS
 scene2sim from-3dgs \
   --input capture.ply \
   --out runs/demo/twin \
   --background-mode hybrid_gs
 
-# 3. 静态几何/贴地/PBR/哈希 + 可选 MuJoCo 重力沉降验收
+# 3. 静态几何/贴地/PBR/哈希 + MuJoCo 重力沉降验收
 scene2sim sim-verify runs/demo/twin --out runs/demo/verify.json
 
 # 4. 单域隔离修订（示例：将 obj_01 精确贴合支撑面）
@@ -103,9 +108,31 @@ scene2sim refine \
   --patch-json '{"snap_to_support": true}' \
   --reason "Eliminate support gap"
 
+# 4b. 可选：将单个物体替换为 Hunyuan3D / TRELLIS / Blender 精模（自动对齐世界位姿与重算 CoACD）
+scene2sim upgrade-asset \
+  --base runs/demo/twin_r1 \
+  --out runs/demo/twin_r2 \
+  --object obj_01 \
+  --mesh highres_asset.glb \
+  --reason "Swap hero object with external high-res mesh"
+
 # 5. 生成 10 个无碰撞 Digital Cousins 用于策略数据生成
 scene2sim cousins --base runs/demo/twin_r1 --out runs/demo/cousins --count 10 --seed 20261201
 ```
+
+### 真实公开 3DGS 基准实测（Mip-NeRF 360，MuJoCo 4.0.1 实跑）
+
+在 5 个公开百万级真实 3DGS 扫描（4 个 `.splat` + 1 个 243 MB 原生 `.ply`，开启平滑 Marching Cubes + `xatlas` 512×512 PBR 贴图烘焙 + CoACD 凹体多凸包 + 平底补全）上实测：
+
+| 场景 | 转换耗时 | 前景物体 | 视觉三角面 | 碰撞凸包 | 静态验收 | MuJoCo 重力沉降位移 | Digital Cousins |
+|---|---:|---:|---:|---:|:---:|---:|:---:|
+| `bonsai-7k-mini.splat` | 4.54 s | 1 | 11,726 | 12 | PASS | 0.00 mm | 3/3 |
+| `counter-7k.splat` | 5.76 s | 4 | 17,903 | 21 | PASS | 0.07 mm | 3/3 |
+| `kitchen-7k.splat` | 10.04 s | 7 | 38,682 | 37 | PASS | 2.70 mm | 3/3 |
+| `room-7k.splat` | 10.18 s | 8 | 49,244 | 24 | PASS | 0.92 mm | 3/3 |
+| `counter.ply` (243 MB) | 12.27 s | 8 | 39,292 | 70 | PASS | 0.04 mm | 3/3 |
+
+> 注：以上公开扫描为无标定 COLMAP 尺度（基准中显式标注 `colmap_approx_tabletop` 并传入 `--scale 0.35 --input-up-axis colmap`）；无标注模式依赖几何连通聚类而非开放词汇语义分割，如需精确按语义拆解请传入 `--objects-spec`（兼容 InteriorGS `labels.json`）或带逐高斯 `semantic_id` 的点云。
 
 ### 2）其他输入模态
 
@@ -163,9 +190,10 @@ workflow/
   r2s/
     inputs_adapter.py           7 种输入模态冻结与 SHA-256 校验
     gs_to_pbr.py                3DGS 解析、支撑面对齐、前景/背景拆分、PBR .glb/.obj、USD/MJCF 导出
+    mesh_pbr.py                 Marching Cubes 平滑重建、xatlas UV 展开、512×512 PBR 烘焙、CoACD 凹体分解
     cousins.py                  Digital Twin → Digital Cousins 确定性扩增
     sim_verify.py               静态几何/支撑/PBR/哈希 + MuJoCo 重力沉降验收
-    scene_refine.py             单域隔离修订与重导出
+    scene_refine.py             单域隔离修订与外部精模热替换（upgrade-asset）
     cli.py                      统一 scene2sim CLI
     core.py / workcell.py ...   quality_v2 多阶段 DAG、Blender 建模/渲染/动力学与工位工具
 tests/                          CPU 单元测试与契约回归

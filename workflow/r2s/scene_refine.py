@@ -217,3 +217,174 @@ def apply_object_refinement(
         "entry_mjcf": str(mjcf_path),
         "manifest": str(out / "manifest.json"),
     }
+
+
+def upgrade_object_asset(
+    base_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    object_id: str,
+    mesh_path: str | Path,
+    use_coacd: bool = True,
+    coacd_threshold: float = 0.05,
+    coacd_max_hulls: int = 12,
+    reason: str = "Upgrade foreground asset with external high-res mesh",
+) -> dict[str, Any]:
+    """Replace an object's visual/collision mesh with an external `.glb`/`.obj` asset
+    (e.g. from Hunyuan3D / TRELLIS / SAM3D / Blender), auto-aligned to its 3DGS world AABB
+    and support surface, with fresh CoACD convex collision hulls."""
+    import numpy as np
+    import trimesh
+    from .gs_to_pbr import write_obj_mtl
+    from .mesh_pbr import decompose_collision_coacd, write_glb_pbr_textured
+
+    base = Path(base_dir).resolve()
+    out = Path(out_dir).resolve()
+    if base == out:
+        raise ValueError("upgrade_object_asset must write to a fresh output directory")
+    base_scene_path = base / "scene.json"
+    if not base_scene_path.is_file():
+        raise FileNotFoundError(f"Base scene.json not found: {base_scene_path}")
+    actual_sha = _sha256_file(base_scene_path)
+
+    scene = json.loads(base_scene_path.read_text(encoding="utf-8"))
+    if not any(o.get("id") == object_id for o in scene.get("objects", [])):
+        raise KeyError(f"Object {object_id!r} not found in {base_scene_path}")
+
+    loaded = trimesh.load(str(Path(mesh_path).resolve()), force="mesh")
+    if isinstance(loaded, trimesh.Scene):
+        loaded = trimesh.util.concatenate(list(loaded.geometry.values()))
+    verts = np.asarray(loaded.vertices, dtype=np.float64)
+    faces = np.asarray(loaded.faces, dtype=np.int32)
+    if len(verts) < 4 or len(faces) < 4:
+        raise ValueError(f"Invalid external mesh: {mesh_path}")
+
+    if (out / "manifest.json").exists():
+        raise FileExistsError(f"Output directory already contains manifest.json: {out}")
+    out.mkdir(parents=True, exist_ok=True)
+    for sub in ("objects", "background"):
+        src_sub = base / sub
+        if src_sub.is_dir():
+            shutil.copytree(src_sub, out / sub, dirs_exist_ok=True)
+
+    updated = copy.deepcopy(scene)
+    obj = next(o for o in updated["objects"] if o["id"] == object_id)
+    target_dims = np.asarray(obj["dimensions_m"], dtype=np.float64)
+
+    # Center and uniformly scale external mesh to fit target max extent while preserving aspect ratio
+    vmin, vmax = verts.min(axis=0), verts.max(axis=0)
+    vext = np.maximum(vmax - vmin, 1e-5)
+    scale = float(target_dims.max() / vext.max())
+    verts = (verts - 0.5 * (vmin + vmax)) * scale
+    new_dims = verts.max(axis=0) - verts.min(axis=0)
+    normals = np.asarray(loaded.vertex_normals, dtype=np.float64)
+    if normals.shape != verts.shape:
+        normals = np.zeros_like(verts)
+        normals[:, 2] = 1.0
+    uvs = np.zeros((len(verts), 2), dtype=np.float64)
+    if hasattr(loaded.visual, "uv") and loaded.visual.uv is not None and len(loaded.visual.uv) == len(verts):
+        uvs = np.asarray(loaded.visual.uv, dtype=np.float64)
+
+    obj_dir = out / "objects" / object_id
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    pbr = obj["pbr"]
+    albedo_rel = obj.get("assets", {}).get("albedo_png")
+    albedo_png = (out / albedo_rel) if (albedo_rel and (out / albedo_rel).is_file()) else None
+    obj_path, mtl_path = write_obj_mtl(
+        obj_dir / f"{object_id}.obj", verts, normals, uvs, faces,
+        material_name=f"{object_id}_mat", pbr=pbr,
+        albedo_map=albedo_png.name if albedo_png else None,
+    )
+    glb_path = write_glb_pbr_textured(
+        obj_dir / f"{object_id}.glb", verts, normals, uvs, faces, pbr,
+        albedo_png_path=albedo_png, name=object_id,
+    )
+
+    hulls_rel: list[str] = []
+    col_backend = "single_hull"
+    col_dir = obj_dir / "collision"
+    if col_dir.exists():
+        shutil.rmtree(col_dir)
+    if use_coacd:
+        hulls, col_backend = decompose_collision_coacd(
+            verts, faces, threshold=coacd_threshold, max_convex_hull=coacd_max_hulls
+        )
+        if hulls:
+            col_dir.mkdir(parents=True, exist_ok=True)
+            for hi, (hv, hf) in enumerate(hulls):
+                hp, _ = write_obj_mtl(col_dir / f"hull_{hi:02d}.obj", hv, np.zeros_like(hv), np.zeros((len(hv), 2)), hf)
+                hulls_rel.append(hp.relative_to(out).as_posix())
+
+    # Re-snap onto support surface using upgraded height
+    pos = list(obj["pose"]["position"])
+    support_map = {s["name"]: s for s in updated.get("support_surfaces", [])}
+    sup = support_map.get(obj.get("support_surface", ""))
+    if sup is not None and obj.get("snapped_to_support", True):
+        pos[2] = float(sup["height_m"]) + 0.5 * float(new_dims[2])
+    obj["pose"]["position"] = [round(float(x), 5) for x in pos]
+    obj["dimensions_m"] = [round(float(x), 5) for x in new_dims]
+    obj["bounds_world_min"] = [round(pos[i] - 0.5 * float(new_dims[i]), 5) for i in range(3)]
+    obj["bounds_world_max"] = [round(pos[i] + 0.5 * float(new_dims[i]), 5) for i in range(3)]
+    obj["assets"].update({
+        "glb": glb_path.relative_to(out).as_posix(),
+        "obj": obj_path.relative_to(out).as_posix(),
+        "mtl": mtl_path.relative_to(out).as_posix() if mtl_path else None,
+        "collision_hulls": hulls_rel,
+        "collision_backend": col_backend,
+        "mesh_backend": f"external_asset({Path(mesh_path).name})",
+    })
+    updated["asset_upgrade_receipt"] = {
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "base_scene_sha256": actual_sha,
+        "object_id": object_id,
+        "external_mesh": str(Path(mesh_path).resolve()),
+        "external_mesh_sha256": _sha256_file(Path(mesh_path).resolve()),
+        "coacd_hulls": len(hulls_rel),
+        "reason": reason,
+    }
+    (out / "scene.json").write_text(json.dumps(updated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    usda_path = write_scene_usda(updated, out)
+    mjcf_path = write_scene_mjcf(updated, out)
+
+    files = []
+    for p in sorted(out.rglob("*")):
+        if not p.is_file() or p.name == "manifest.json":
+            continue
+        rel = p.relative_to(out).as_posix()
+        role = "root_usd" if rel == "scene.usda" else ("mjcf" if rel == "scene.xml" else "artifact")
+        files.append({"path": rel, "sha256": _sha256_file(p), "bytes": p.stat().st_size, "role": role})
+
+    manifest = {
+        "schema": "ras/scene-package/1",
+        "id": updated.get("id", "upgraded-scene"),
+        "source": {
+            "kind": updated.get("source", {}).get("kind", "3dgs"),
+            "inputs": [{"path": "base_scene.json", "sha256": actual_sha, "bytes": base_scene_path.stat().st_size, "role": "upgrade_base"}],
+            "scale_evidence": updated.get("source", {}).get("scale_evidence", "inherited"),
+        },
+        "producer": {"repo": "Roboparty/Scene2Sim", "version": "scene2sim-0.3.0", "command": f"scene2sim upgrade-asset --object {object_id}"},
+        "created_at": updated["asset_upgrade_receipt"]["created_at"],
+        "units": {"length": "m"},
+        "up_axis": updated.get("up_axis", "Z"),
+        "entry": usda_path.name,
+        "files": files,
+        "upstream": [{"kind": "scene", "id": updated.get("id", "base"), "manifest_sha256": actual_sha}],
+        "objects": [
+            {"name": o["id"], "prim_path": f"/World/Objects/{o['id']}", "category": o.get("category", "object"),
+             "graspable": bool(o.get("graspable", True)), "mass_kg": o.get("physics", {}).get("mass_kg", 0.2), "deformable": "none"}
+            for o in updated.get("objects", [])
+        ],
+        "support_surfaces": [{"name": s["name"], "prim_path": s["prim_path"], "height_m": s["height_m"]} for s in updated.get("support_surfaces", [])],
+        "simulators": ["isaacsim", "mujoco"],
+        "status": {"accepted": False, "deployed": False},
+        "notes": f"Upgraded {object_id} mesh with {Path(mesh_path).name} ({len(hulls_rel)} CoACD hulls).",
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {
+        "out_dir": str(out),
+        "object_id": object_id,
+        "coacd_hulls": len(hulls_rel),
+        "entry_usd": str(usda_path),
+        "entry_mjcf": str(mjcf_path),
+        "manifest": str(out / "manifest.json"),
+    }
