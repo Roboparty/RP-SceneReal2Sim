@@ -29,10 +29,10 @@ def write_manifest(out, package_id, kind, entry, *, objects=(), cameras=(), inpu
     files = [file_record(p, out, 'root_usd' if p.relative_to(out).as_posix() == entry else 'artifact')
              for p in sorted(out.rglob('*')) if p.is_file() and p.name not in excluded
              and p.suffix != '.log']
-    doc = dict(schema='rp-real2sim2real/scene-package/1', id=package_id,
+    doc = dict(schema='ras/scene-package/1', id=package_id,
                source=dict(kind=kind, inputs=list(inputs), scale_evidence=scale_evidence),
-               producer=dict(repo='Roboparty/RP-SceneReal2Sim', version='workcell-scene-package-1',
-                             command='r2s scene package export'),
+               producer=dict(repo='Roboparty/Scene2Sim', version='scene2sim-0.3.0',
+                             command='scene2sim export-package'),
                created_at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
                units=dict(length='m'), up_axis='Z', entry=entry, files=files,
                upstream=[],

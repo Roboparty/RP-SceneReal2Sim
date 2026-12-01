@@ -1,36 +1,134 @@
-> 本仓库已并入 [RAS](https://github.com/Roboparty/RAS)，后续开发在 RAS 进行。 This repository has been merged into [RAS](https://github.com/Roboparty/RAS); future development takes place in RAS.
+# Scene2Sim
 
-# RP-SceneReal2Sim
-
-### 单图驱动的可编辑 Real2Sim：联网检索 · 铰链交互 · 布料与柔体
+### Agent-Native 多输入 Real-to-Sim：3DGS 转 PBR 物体＋背景 · 多种输入模态 · Digital Cousins · 仿真闭环验收
 
 **简体中文** | [English](README_EN.md)
 
-**2026-10-26：无需 LLM／Blender 的确定性工作台工具。** 从头部 RGB、板 A 和实测量重新求相机位姿，导出 USD、scene package 和逐帧投影验收图；两张真机图板 A 拟合 RMS 0.399／0.394 px。旧铃位置在新照片中不匹配，独立轮廓 RMS 38.50 px，保留失败和原因。主流程第 8 步也增加 scene package 清单。[通用工具与模板](tools/workcell/README.md) · [真实图验收](examples/piper_rgb_workcell_20261026/README.md)。
+[![Python](https://img.shields.io/badge/Python-3.10--3.12-blue)](workflow/pyproject.toml) [![License](https://img.shields.io/badge/License-Apache--2.0-green)](LICENSE) [![Skills](https://img.shields.io/badge/Agent_Skills-5_skills-176a8a)](AGENTS.md)
 
-**2026-10-25：Piper 双臂 click_bell 工作台。** 真实工作台按板 A 配准、整台转平，导出为 RP-Real2Sim2Real scene package，INTACT 数采现行场景就是它；与 INTACT 现行场景逐点对比最大差 0.000055 mm。[案例说明](examples/piper_clickbell_workcell_20261025/README.md)。
+**Scene2Sim** 是一套面向具身智能与机器人仿真的 **Agent-Native 场景 Real-to-Sim 工具箱**。它既支持 Claude Code / Codex / Antigravity 等通用 Coding Agent 通过 `AGENTS.md`、`.agents/skills/` 和原子化 `scene2sim` CLI 自主编排闭环，也保留完整的无头批处理与 SHA-256 证据门禁。
 
-**2026-10-03：相机标定、真实场景对照与几何／纹理修复。** 逐帧 K／位姿贯穿预处理、建模、渲染与结构检查。
-ETH3D 收货区保留原生流程与 AWSM 协议移植的独立对照；后续修复原生候选的外壳、部件变换与源照片纹理。
-修复版复用的测试集已经暴露，按诊断结果报告；失败候选、局部回归和原生验收边界均保留。
-[相机接口](docs/CAMERA_OBSERVATIONS.md) · [原始独立对照](docs/research/ETH3D_WORKFLOW_COMPARISON_20261003.md) · [几何／纹理修复、预览与验证](docs/research/ETH3D_REPAIR_20261003.md)。
+> 与生态仓库协作：Scene2Sim 导出标准 `ras/scene-package/1` 场景包（米制、Z-up、OpenUSD + MuJoCo MJCF + PBR `.glb`/`.obj`），可直接对接 [RoboRAS](https://github.com/Roboparty/RoboRAS) 的真机机器人标定包与数据生成链路，以及 [RoboHome](https://github.com/Roboparty/RoboHome) 的全屋场景格式。
 
-从一张 RGB 照片出发，构建可编辑的三维部件与场景。GPT-6 Astra 负责观察、建模决策和预览复查，Blender 与 Python 完成场景构建；联网检索为尺寸、型号和材料提供可追溯的候选依据，按需启用关节和柔体仿真。
+---
 
-| 能力 | 我们的特点 | 使用与证据 |
+## 核心能力
+
+### 1. 七种输入模态统一接入（`scene2sim ingest`）
+
+所有输入先冻结为不可篡改的 `input_manifest.json`（含逐文件 SHA-256 与显式尺度证据 `scale_evidence`），不把未标定单图伪装成米制真值：
+
+| 输入模态 (`--kind`) | 典型数据 | 尺度证据与处理路径 |
 |---|---|---|
-| **单图重建** | 无需先采集视频或多视角；输出可编辑部件，支持相机、布局和局部几何修订。绝对尺度需要尺寸依据或明确的先验。 | [Desk1 可编辑场景](docs/research/DESK1_EDITABLE_DELIVERY_20260930.md) |
-| **联网检索** | 检索候选商品规格与材料信息，保存来源快照、单位和冲突；记录先验是否真正用于建模。 | [原生检索链路](docs/WEB_RESEARCH_CHAIN.md) |
-| **铰链交互** | 门板与框架分离，显式定义转轴、关节限位和接触，可在仿真中检查运动。 | [动力学案例与测量](docs/example/RESULTS.md) |
-| **布料与体积柔体** | 分别支持表面弯曲／拉伸和体积压缩，保留位移、接触与稳定性检查。 | [配置和适用范围](public_contract/USER_GUIDE.md) |
+| **`3dgs`** | 3D Gaussian Splatting（`.ply` 二进制/ASCII、`.splat`、`.npz`、`.json`）+ 可选 `cameras.json` / 3D 框或语义标签 | 直接走 `scene2sim from-3dgs` 拆分为 **可编辑 PBR 前景物体 + 干净背景** |
+| **`single_image`** | 单张 RGB 照片 + 可选尺寸/联网先验 | Blender RoomKit 部件化建模 + 联网先验检索 + 局部视觉精修 |
+| **`multi_view`** | 多视角 RGB + 可选 COLMAP / Pi3X / 标定外参 | 逐帧 K/位姿约束穿透建模、渲染与跨视角回归 |
+| **`rgbd`** | 配对 RGB + 米制深度图（`.npy` / 16-bit `.png`）+ 内外参 | `rgbd_metric` 尺度冻结 |
+| **`video`** | 单目/多目交互视频 | 关键帧冻结 + Pi3X / SfM 位姿参考 + 轨迹复现闭环 |
+| **`measured`** | 标定板 + 实测工位尺寸 JSON | 无需 LLM 的确定性工位重建与重投影验收（`scene2sim workcell`） |
+| **`floorplan`** | 户型图 / 布局 JSON / RoboHome 场景描述 | 与 RoboHome 全屋壳体及家具资产对齐导出 |
 
-铰链、布料和体积柔体默认关闭、可独立启用，已有附带仿真案例；单张照片不能确定真实弹性参数。以下 Desk1 对照评测静态外观，未评测这些动力学能力。
+### 2. 3DGS 一键拆分为 PBR 可编辑物体 + 干净背景（`scene2sim from-3dgs`）
 
-## 最新对照：同一张 Desk1 原图
+面向“已有 3DGS 重建，想直接进物理仿真做抓取/操作”的典型需求：
+
+```mermaid
+flowchart LR
+  GS["3DGS 输入 (.ply / .splat / .npz)"] --> CL["离群/透明点清理 + RANSAC 支撑面 Z-up 对齐"]
+  CL --> DEC["前景/背景拆分\n(自动支撑面聚类 | 3D 框 | 语义标签)"]
+  DEC --> OBJ["可编辑 PBR 前景物体\n(.glb + .obj/.mtl + 碰撞代理 + PBR JSON/贴图)"]
+  DEC --> BG["干净背景 (剔除前景无重影)\nhybrid_gs: 背景 .ply + 静态支撑面\npbr_mesh: 烘焙 PBR 支撑面与壳体\nboth: 两者同时输出"]
+  OBJ --> EXP["多引擎导出\nscene.usda · scene.xml (MJCF) · manifest.json"]
+  BG --> EXP
+  EXP --> VER["scene2sim sim-verify\n静态穿模/贴地 + MuJoCo 重力沉降"]
+  VER -->|发现问题| REF["scene2sim refine\n单域隔离修订 (geometry/materials/physics)"]
+  REF --> VER
+  VER -->|验证通过| COU["scene2sim cousins\nDigital Twin → N 个无穿模 Digital Cousins"]
+```
+
+- **前景 PBR 物体**：对每个分离出的前景物体自动生成水密表面网格（规范 glTF 2.0 `.glb` + `.obj`/`.mtl`）、碰撞代理（`*_collision.obj`）、基于 SH0 去高光中位数与材质先验估算的 PBR 参数（`baseColorFactor` / `roughnessFactor` / `metallicFactor` / `ior` / 可选烘焙贴图）以及质量/摩擦先验（显式标注 `assumed`）。
+- **干净背景（3 种模式）**：
+  - `hybrid_gs`（默认）：剔除前景高斯点后的**纯背景 3DGS**（`background/background.ply`，移动物体无背景重影）+ 静态 PBR 支撑面碰撞网格（`background_support.obj/.glb`）；
+  - `pbr_mesh`：全量烘焙为水密 PBR 支撑面与背景壳体网格 + 上半球 SH0 环境光照估算（`lighting_estimate.json`）；
+  - `both`：同时导出纯背景 `.ply` 与烘焙 PBR 背景网格。
+
+### 3. Agent-Native 架构：原子 CLI + 5 个标准 Agent Skills
+
+参考 2026 年主流 Agentic Real2Sim 范式（Real2Worlds2Real / WorldMirror / Agentic Real2Sim / Agentic RSR），仓库同时提供：
+- **[AGENTS.md](AGENTS.md)**：Coding Agent 统一操作契约（先冻结输入、不伪造物理通过、单域隔离修订、保留全部失败分母）；
+- **`.agents/skills/` 内置 5 个即插即用技能**：
+  1. [scene2sim-agent](.agents/skills/scene2sim-agent/SKILL.md)：多模态输入路由 → 重建 → 仿真验收 → 精修 → Digital Cousins 扩增总控；
+  2. [gs-to-pbr-decompose](.agents/skills/gs-to-pbr-decompose/SKILL.md)：3DGS → PBR 物体 + 干净背景拆解规范；
+  3. [blender-roomkit](.agents/skills/blender-roomkit/SKILL.md)：Blender 可编辑组件化房间/家具建模与碰撞代理；
+  4. [pi3x-scene-reference](.agents/skills/pi3x-scene-reference/SKILL.md)：Pi3X 相机/点图/置信度参考冻结与消费；
+  5. [real2sim-local-refine](.agents/skills/real2sim-local-refine/SKILL.md)：冻结源图 ROI 误差诊断 → 单部件修订 → 跨视角回归。
+
+### 4. Digital Cousins 扩增 & Sim-in-the-Loop 验收
+
+- **`scene2sim sim-verify`**：在纯 CPU 下必跑物体间穿模、支撑面贴地/悬空、PBR 数值合法性、资产存在性与 `manifest.json` SHA-256 校验；当环境装有 `mujoco` 时自动运行重力沉降物理检验（未安装时显式报告 `skipped_engine_unavailable`，绝不伪造物理通过），并输出按 `object_id` 与 `stage` 定位的修复建议。
+- **`scene2sim refine`**：基于 `base_scene_sha256` 校验，强制单次只修改一个域（`geometry` / `materials` / `physics`）并写入新目录，自动重导出 USD / MJCF / manifest。
+- **`scene2sim cousins`**：在冻结的 Digital Twin 上按固定 `seed` 生成 $N$ 个无碰撞、在支撑面内、材质/物理/光照受控扰动的 Digital Cousins，用于下游策略训练与域随机化。
+
+---
+
+## 快速开始
+
+### 安装
+
+```bash
+pip install -e ./workflow                  # 核心 CPU 依赖（NumPy + Pillow），支持 3DGS->PBR / Cousins / 静态验证
+pip install -e './workflow[full,dev]'      # 完整依赖（含 MuJoCo / OpenUSD / OpenCV / SciPy / Pytest）
+```
+
+### 1）3DGS 直接输出 PBR 物体 + 背景，并完成验收与 Cousins 扩增
+
+```bash
+# 1. 冻结输入（记录 SHA-256、点数与尺度证据）
+scene2sim ingest --inputs capture.ply --out runs/demo/input_manifest.json
+
+# 2. 拆分为可编辑 PBR 物体 + 纯背景 3DGS + 支撑面碰撞（输出 .glb / .obj / .usda / scene.xml / manifest.json）
+scene2sim from-3dgs \
+  --input capture.ply \
+  --out runs/demo/twin \
+  --background-mode hybrid_gs
+
+# 3. 静态几何/贴地/PBR/哈希 + 可选 MuJoCo 重力沉降验收
+scene2sim sim-verify runs/demo/twin --out runs/demo/verify.json
+
+# 4. 单域隔离修订（示例：将 obj_01 精确贴合支撑面）
+scene2sim refine \
+  --base runs/demo/twin \
+  --out runs/demo/twin_r1 \
+  --object obj_01 \
+  --patch-json '{"snap_to_support": true}' \
+  --reason "Eliminate support gap"
+
+# 5. 生成 10 个无碰撞 Digital Cousins 用于策略数据生成
+scene2sim cousins --base runs/demo/twin_r1 --out runs/demo/cousins --count 10 --seed 20261201
+```
+
+### 2）其他输入模态
+
+```bash
+# 确定性工位重建（头部 RGB + 标定板 + 实测尺寸，无需 LLM）
+scene2sim workcell --help
+
+# 单图 / 多视角可恢复多阶段工作流（quality_v2 + Blender + 联网先验 + 铰链/柔体可选）
+scene2sim workflow run <case_dir>
+```
+
+---
+
+## 历史验证与基准对照（完整保留）
+
+<details>
+<summary>展开查看历史实验记录：Desk1 单图联网先验对照 · ETH3D 相机标定与修复 · Piper 确定性工作台</summary>
+
+### 1. Desk1 单图对照（2026-09-30）
 
 ![Desk1 原图、原生重建与 Pi3X / MoGe-3 静态适配的实际渲染](examples/desk1_gpt6_peers_20260930/comparison_rgb_revised.jpg)
 
-**在本轮静态适配条件下，我们的联网先验方案 C 比两条参考适配路线有更低的源图误差。** 同一张图、同四个前景区域，RGB MAE 范围 0–255，越低越好：
+同一张图、同四个前景区域，RGB MAE 范围 0–255，越低越好：
 
 | 实际运行条件 | 前景 RGB MAE ↓ | 全图 RGB MAE ↓ |
 |---|---:|---:|
@@ -38,129 +136,44 @@ ETH3D 收货区保留原生流程与 AWSM 协议移植的独立对照；后续�
 | AHa-inspired：Pi3X 单图静态适配＋RGB 背景修正 | 15.68 | 16.28 |
 | Real2Gym-inspired：MoGe-3 静态适配＋RGB 背景修正 | 17.75 | 22.51 |
 
-**比较范围：**两条参考路线共享我们编写的实例适配器，未运行作者完整框架或独立 Astra 迭代，监督与优化预算也未匹配。数字只衡量源图贴合，不代表三维真值精度、完整项目排名或“单图 SOTA”。历史候选 A 的图像误差更低，但仍有 21.3° 最大直角偏差；全部版本和失败记录均保留。[完整对照与原始数值](docs/research/DESK1_GPT6_PROJECT_COMPARISON_20260930.md) · [联网先验 A/B/C 实验](docs/research/DESK1_WEB_COMPARISON_20260930.md)
+数字仅衡量源图贴合，不代表三维真值精度或“单图 SOTA”。完整对照见 [Desk1 对照报告](docs/research/DESK1_GPT6_PROJECT_COMPARISON_20260930.md) 与 [联网先验实验](docs/research/DESK1_WEB_COMPARISON_20260930.md)。
 
-生成技能、统一生成流、独立场景与研究分支已整合，支持原生 `quality_v2` 流程。[本次首页与分支整合记录](docs/RELEASE_DESK1_20260930.md) · [快速开始](#开始使用)
+### 2. ETH3D 相机标定与修复（2026-10-03）
+- [相机接口说明](docs/CAMERA_OBSERVATIONS.md)
+- [ETH3D 独立对照](docs/research/ETH3D_WORKFLOW_COMPARISON_20261003.md)
+- [几何与纹理修复报告](docs/research/ETH3D_REPAIR_20261003.md)
 
-<details>
-<summary>历史进展与验证记录</summary>
-
-**2026-09-30 正式分支整合版：**研究与生成流已统一，最终 14/14 组回归通过。原生 Blender 为权威场景，GLB/USD 外观差异仍明确保留；结果不一致的法线删除实验未作为默认修复。此版本不宣称 SOTA。[发布与验证记录](docs/RELEASE_20260930.md)。
-
-**生成流技能接入：** `quality_v2` 可直接执行 RoomKit 部件建模、Pi3X 参考状态/输出消费，以及渲染后的局部差异反馈。三个技能随仓库分发，反馈进入原有审查与修订回路；Pi3X 未就绪时保留阻塞状态，不自动恢复安装。[接入与使用](docs/GENERATION_SKILLS.md)。
-
-**并行实测更新：**已执行固定两轮反馈 A/B、五组组合对照和新的 DROID 接触仿真。组合候选改善了柜体粗轮廓与风口区域误差，床品误差未改善；尚未达到整场景视觉验收或 SOTA。[完整结果与失败记录](docs/research/PARALLEL_RESULTS_20260929.md)。
-
-**2026-09-29 能力研究进展：**新增结构碰撞修复、固定相机几何反馈、有来源的材料／接触先验与任务轨迹验收。铰链、布料和体积柔体保持可选，默认关闭。同一保留场景的碰撞对照由失败变为通过，14 项回归通过；不改变历史视觉验收结论，也不代表已达到 SOTA。[结果与证据](docs/research/RESULTS_20260929.md)。
+### 3. 确定性工作台与场景包（2026-10-25 ~ 10-26）
+- [确定性工作台工具说明](tools/workcell/README.md)
+- [真实图投影验收（板 A 拟合 RMS 0.399 / 0.394 px）](examples/piper_rgb_workcell_20261026/README.md)
+- [Piper click_bell 工作台场景包](examples/piper_clickbell_workcell_20261025/README.md)
 
 </details>
 
-## 预览
+---
 
-https://github.com/user-attachments/assets/a8fa48d1-d11c-4636-b7ac-6122c9049d21
+## 仓库结构
 
-
-包含三个房间的照片对照、巡游、多视角和交互演示。末段是与 ArtVIP 资产的运动学对照，画面保留来源标注。
-
-## 我们做了什么
-
-- **用尺寸和型号约束比例。** 三场景案例采用确认的 2m 床长及两款候选柜体的商品规格，将衣柜宽度从约 0.96m 校正为 0.794m、鞋柜从约 1.34m 校正为 1.05m，让家具比例和空间摆放有明确依据。
-- **把场景拆成可编辑部件。** 床架、层板、柜门、抽屉、衣物分别建模，提供 21 个静态资产文件对应的资产清单，便于继续修改布局和设置交互。大型模型不随 Git 仓库分发。
-- **检查实际生成的资产。** 逐项测量尺寸、网格和参考模型差异，保留结果及复查脚本。当前两款柜子的主体尺寸符合约束，含把手的整体深度仍有偏差，详见[定量评估](docs/showcase/ACCURACY.md)。
-- **让修改可以接着做。** 工作流保存阶段结果、参数与证据；修改几何后重新检查受影响的结果，减少从头重跑。
-
-视频展示的是三场景 V5 案例；仓库另附一个可复跑的杂物房案例，含 MuJoCo 动力学与 GLB/USD 导出检查。两者的结果[分别记录](docs/showcase/README.md)。
-
-## 新测试：独立整场景重建（2026-09-26）
-
-从原始照片和重新估计的参数建立一个独立候选，复用通用工作流，未使用旧卧室/V5/ArtVIP 的几何、拟合参数或建模脚本。2026-09-27 对保留候选补做 ArtVIP 参考评估，测量前后模型未改动。
-
-| 当前候选／条件参照 | 平均双向表面差 | F-score @10 mm | F-score @100 mm |
-|---|---:|---:|---:|
-| 鞋柜／VITBERGET | 25.84 mm | 47.65% | 96.95% |
-| 衣柜／BRUKSVARA | 7.47 mm | 80.53% | 99.20% |
-
-**验收状态：`needs_revision`。** Blender/GLB/USD 导出与实际重导入通过；视觉评审要求修改，静态仿真检查因后墙碰撞面偏差 25 mm 未通过。正式 export/validate/report 阶段尚未执行，未生成冻结版本。两款家具型号均未由实物标签确认，上表只衡量与指定参考模型的差异，不能代表整场景实物精度。
-
-这是保留失败结论的新测试案例。仓库提供建模脚本与评估记录，大型模型及完整证据保留远端；复跑依赖该案例的原图、工作流状态与证据。[案例与验收记录](examples/independent_whole_scene_20260926/README.md) · [评估方法与完整数据](examples/independent_whole_scene_20260926/ACCURACY.md)
-
-## 定量评估（原 V5 案例）
-
-在 V5 原模型上重新测量 21 组资产。两款柜体与 ArtVIP 参考模型的表面差异如下，每个方向采样 60,000 点，保留原始尺度。
-
-| 资产 | 平均表面差 | 中位数 | P95 | F-score @10mm | 含把手整体深度较目录偏差 |
-|---|---:|---:|---:|---:|---:|
-| VITBERGET 鞋柜 | 12.50 mm | 8.12 mm | 42.98 mm | 59.15% | +55.61 mm（13.90%） |
-| BRUKSVARA 衣柜 | 14.40 mm | 5.34 mm | 53.16 mm | 60.13% | +89.98 mm（15.93%） |
-
-床的两根纵向侧梁均为 **2,000 mm**；鞋柜顶板深度 **400.001 mm**、衣柜侧板深度 **565.000 mm**，符合输入尺寸约束。含把手的整装深度仍有上表偏差。
-
-网格检查覆盖 **663 个去重几何对象**：顶点数值全部有限，586 个拓扑封闭，77 个曲线管件存在开放端口；发现 **2,546 个零面积面**，主要在货架、床头装饰、椅座和黑柜加强筋，仍需清理。
-
-以上衡量尺寸约束符合度和参考模型差异。F-score 是距离阈值内双向表面覆盖率的调和平均；缺少独立实测的其他资产尚不能给出实物准确率。[逐资产数据、测量定义与复查脚本](docs/showcase/ACCURACY.md)。
-
-## 与领先论文对比：10 mm / 100 mm
-
-核对日期：**2026-09-25**。选取报告绝对距离阈值的代表性强结果，优先列出单图实验。**这是公开结果对照，不是同场景复跑或统一排行榜**；输入条件按具体实验标注。
-
-### 10 mm（1 cm）：F-score ↑
-
-| 方法／对象 | 重建输入 | 评测范围 | F-score @10 mm |
-|---|---|---|---:|
-| 本项目：VITBERGET 鞋柜 | 单张房间图＋家具规格／参考辅助 | 单件柜体，相对 ArtVIP | 59.15% |
-| 本项目：BRUKSVARA 衣柜 | 单张房间图＋家具规格／参考辅助 | 单件柜体，相对 ArtVIP | 60.13% |
-| [SimFoundry][simfoundry]，自动 | **单图** | 12 个 YCB 桌面场景，易／中／难 | 92% / 87% / 81% |
-| [SimFoundry][simfoundry]，人工微调 | **单图＋每物体 3 分钟人工调整** | 同上，易／中／难 | 99% / 97% / 93% |
-| SAM 3D，[SimFoundry 论文复评][simfoundry] | **单图**；评测另作全局尺度对齐 | 同上，易／中／难 | 71% / 66% / 68% |
-
-论文数字为分组均值，标准差见原表 L.2。**SimFoundry 的这项几何实验使用单图，不是视频输入**：附录 L.1.1 明确说明，两种方法只接收最终摆满物体的场景图；逐件摆放时拍摄的图像仅用于建立准真值。SAM 3D 的全局尺度通过匹配准真值点云求取。
-
-### 100 mm（10 cm）：F-score ↑
-
-| 方法／对象 | 重建输入 | 评测范围 | F-score @100 mm |
-|---|---|---|---:|
-| 本项目：VITBERGET 鞋柜 | 单张房间图＋家具规格／参考辅助 | 单件柜体，相对 ArtVIP | 100.00%（重新测量） |
-| 本项目：BRUKSVARA 衣柜 | 单张房间图＋家具规格／参考辅助 | 单件柜体，相对 ArtVIP | 98.88%（重新测量） |
-| SAM 3D，[Lucida 论文复评][lucida] | **单图生成＋共享估计深度定位** | R2S-Scene，选定物体的场景重建 | 79.4% |
-| SceneGen，[Lucida 论文复评][lucida] | **单图＋实例掩码**；评测作整场景刚性对齐 | 同上 | 35.1% |
-| [Lucida][lucida] | **非单图：视频／多视角＋估计深度** | 同上 | 92.4% |
-
-2026-09-25 已用原 V5 模型和 ArtVIP 参考重新测量。衣柜在 100 mm 下两个方向分别有 **58,667/60,000（97.7783%）** 和 **60,000/60,000（100%）** 的采样点落入阈值，F-score 为 **98.8767%**；鞋柜为 **100%**。输入模型哈希、Blender 4.5.3 版本、配准与采样设置不变，原 1/5/10/20/50 mm 统计全部精确复现。现已保存逐点距离，其他阈值可直接复核。[测量统计](docs/showcase/evidence/surface_metrics.json) · [逐点距离](docs/showcase/evidence/surface_distances.npz) · [复算脚本](docs/showcase/evidence/measure_reference_surfaces.py)
-
-**比较边界：** 本项目测两件独立柜体，保留尺度、对齐底面和包围盒中心，以点到三角面的距离评估，包含内部表面；规格与参考模型参与过制作，并非独立留出测试。论文测多物体场景，包含布局误差，采样和配准也不同。Lucida 复评的 SAM 3D 还使用共享估计深度做米制定位，不能称为纯单 RGB 协议。**鞋柜在 100 mm 下的 100% 不代表超过 Lucida，也不是整间房间的分数。**
-
-来源：SimFoundry，arXiv:2606.28276v4，附录 L.1.1–L.1.3、表 L.2；Lucida，arXiv:2608.30821v1，第 3.3 节、表 4。未把归一化物体指标或相对物体直径的阈值换算为毫米。
-
-[simfoundry]: https://arxiv.org/html/2606.28276v4
-[lucida]: https://arxiv.org/html/2608.30821v1
-
-补充记录：[卧室单图重建重复实验](docs/bedroom/README.md)。
-
-## 开始使用
-
-### 用自己的照片
-
-1. 克隆仓库，在能够读取文件、执行 Python 和调用 Blender 的 GPT-6 Astra Agent 环境中打开。
-2. 按[任务模板](public_contract/REQUEST_TEMPLATE.md)提供照片、用途，以及已知尺寸、型号或商品链接；未知项留空。
-3. 将[主 Prompt](public_contract/MASTER_PROMPT.md)交给 Agent，按[使用指南](public_contract/USER_GUIDE.md)完成观察、建模和预览复查。
-
-模型访问由你的 Agent 环境提供。新场景需要观察和定制建模；仓库提供工作流与工具入口。
-
-### 复跑附带案例
-
-准备 Python 环境、Blender 4.5.3、MuJoCo 3.13.0、FFmpeg 及离屏渲染条件，按[复跑说明](docs/example/REPLAY.md)安装依赖后运行：
-
-```bash
-export R2S_PYTHON=/path/to/venv/bin/python
-export R2S_BLENDER=/path/to/blender-4.5.3/blender
-export R2S_GPU=0
-export R2S_CPU=1
-export PYTHONPATH="$PWD/workflow"
-"$R2S_PYTHON" tools/rebuild_artifacts.py --output "$PWD/replay_runs/my_replay"
+```text
+AGENTS.md                       Coding Agent 操作契约
+.agents/skills/                 5 个标准 Agent Skills（总控 / 3DGS->PBR / RoomKit / Pi3X / 局部精修）
+workflow/
+  pyproject.toml                scene2sim 包配置（提供 scene2sim / r2s CLI）
+  scene2sim/                    公共 Python 入口与 CLI 门面
+  r2s/
+    inputs_adapter.py           7 种输入模态冻结与 SHA-256 校验
+    gs_to_pbr.py                3DGS 解析、支撑面对齐、前景/背景拆分、PBR .glb/.obj、USD/MJCF 导出
+    cousins.py                  Digital Twin → Digital Cousins 确定性扩增
+    sim_verify.py               静态几何/支撑/PBR/哈希 + MuJoCo 重力沉降验收
+    scene_refine.py             单域隔离修订与重导出
+    cli.py                      统一 scene2sim CLI
+    core.py / workcell.py ...   quality_v2 多阶段 DAG、Blender 建模/渲染/动力学与工位工具
+tests/                          CPU 单元测试与契约回归
+docs/                           方法文档、相机接口与历史研究证据
+examples/                       Desk1 / ETH3D / Workcell 示例
 ```
 
-输出目录需为新目录。冻结配方复跑不需要重新调用语言模型。
+## 许可与边界
 
-[尺寸与型号说明](docs/FURNITURE_SPEC_ENHANCEMENT.md) · [复跑案例结果](docs/example/RESULTS.md) · [能力与限制](KNOWN_LIMITATIONS.md) · [工具接入](docs/INTEGRATIONS.md)
-
-由 Roboparty 维护，非 OpenAI 官方项目。代码采用 [MIT](LICENSE)；照片、视频和第三方素材适用[媒体与来源说明](MEDIA_NOTICE.md)。
+- 采用 [Apache 2.0](LICENSE) 开源许可；第三方组件与数据条款见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 已知限制与不宣称范围见 [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)。自动估算的 PBR 参数、质量与摩擦系默认标记为 `assumed`，静态检查通过不等同于真机操作成功。

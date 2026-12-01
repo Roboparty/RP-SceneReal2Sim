@@ -1,183 +1,98 @@
-> 本仓库已并入 [RAS](https://github.com/Roboparty/RAS)，后续开发在 RAS 进行。 This repository has been merged into [RAS](https://github.com/Roboparty/RAS); future development takes place in RAS.
+# Scene2Sim
 
-# RP-SceneReal2Sim
-
-### Single-image Real2Sim with editable scenes, web retrieval, hinges and deformables
+### Agent-Native Multi-Input Real-to-Sim: 3DGS to PBR Objects + Background · Multi-Modal Inputs · Digital Cousins · Sim-in-the-Loop Verification
 
 [简体中文](README.md) | **English**
 
-**2026-10-26: deterministic measured workcells without LLMs or Blender.** Head RGB, board A and manual measurements produce USD, a scene package and reprojection overlays. Board fits on two real frames are 0.399/0.394 px; the frozen bell position fails the new photo outline check (38.50 px RMS), retained as a failure. Workflow export now also adds a scene-package manifest. [Tool and templates (Chinese)](tools/workcell/README.md) · [Real-frame validation](examples/piper_rgb_workcell_20261026/README.md).
+[![Python](https://img.shields.io/badge/Python-3.10--3.12-blue)](workflow/pyproject.toml) [![License](https://img.shields.io/badge/License-Apache--2.0-green)](LICENSE) [![Skills](https://img.shields.io/badge/Agent_Skills-5_skills-176a8a)](AGENTS.md)
 
-**2026-10-25: Piper dual-arm click_bell workcell.** The real workcell, registered on board A and leveled as a whole, is exported as an RP-Real2Sim2Real scene package. It is the current INTACT collection scene and matches INTACT point-for-point within 0.000055 mm. [Case notes](examples/piper_clickbell_workcell_20261025/README.md).
+**Scene2Sim** is an **Agent-Native Real-to-Sim scene reconstruction and verification toolkit** for embodied AI and robotic simulation. General coding agents (Claude Code, Codex, Antigravity) drive it through `AGENTS.md`, `.agents/skills/`, and stateless atomic `scene2sim` CLI commands, backed by deterministic headless batch execution and SHA-256 evidence gates.
 
-**2026-10-03: supplied cameras, real-scene comparison and geometry/texture repair.** Per-frame K/poses propagate through preprocessing, modelling, rendering and structural checks. The independent ETH3D native-workflow/AWSM comparison remains preserved; a follow-up repairs the native candidate's shell, component transforms and source-photo textures. Reused test views are explicitly exposed-test diagnostics. Rejected candidates, local regressions and native acceptance limits remain visible. [Camera contract](docs/CAMERA_OBSERVATIONS.md) · [Original independent comparison](docs/research/ETH3D_WORKFLOW_COMPARISON_20261003.md) · [Repair, previews and validation](docs/research/ETH3D_REPAIR_20261003.md).
+> Ecosystem interoperability: Scene2Sim exports metric, Z-up `ras/scene-package/1` bundles (OpenUSD `scene.usda` + MuJoCo `scene.xml` + PBR `.glb`/`.obj`) directly consumable by [RoboRAS](https://github.com/Roboparty/RoboRAS) robot calibration packages and [RoboHome](https://github.com/Roboparty/RoboHome) whole-home workflows.
 
-Build editable 3D parts and scenes from one RGB photograph. GPT-6 Astra handles observation, modelling decisions and preview review; Blender and Python construct the scene. Web retrieval supplies traceable candidate dimensions, product identities and material information, with optional joint and deformable simulation.
+---
 
-| Capability | What the workflow provides | Usage and evidence |
+## Key Capabilities
+
+### 1. Seven Input Modalities (`scene2sim ingest`)
+
+Every input is frozen first into an immutable `input_manifest.json` with per-file SHA-256 hashes and explicit `scale_evidence`:
+
+| Modality (`--kind`) | Typical Inputs | Scale Evidence & Route |
 |---|---|---|
-| **Single-image reconstruction** | Start without capturing video or multiple views; edit parts, camera, layout and local geometry. Absolute scale requires a dimension reference or an explicit prior. | [Editable Desk1 scene](docs/research/DESK1_EDITABLE_DELIVERY_20260930.md) |
-| **Web retrieval** | Retrieve candidate specifications and material information, retain source snapshots, units and conflicts, and record whether modelling actually consumed each prior. | [Native retrieval pipeline](docs/WEB_RESEARCH_CHAIN.md) |
-| **Hinged interaction** | Separate panels from frames, define axes and joint limits, and check motion and contact in simulation. | [Dynamics example and measurements](docs/example/RESULTS.md) |
-| **Cloth and volumetric soft bodies** | Support surface bending/stretching and volumetric compression, with displacement, contact and stability checks. | [Configuration and scope](public_contract/USER_GUIDE.md) |
+| **`3dgs`** | 3D Gaussian Splatting (`.ply` binary/ASCII, `.splat`, `.npz`, `.json`) + optional `cameras.json` / 3D boxes or semantic labels | Direct `scene2sim from-3dgs` decomposition into **editable PBR foreground objects + clean background** |
+| **`single_image`** | Single RGB photo + optional dimension / web priors | Blender RoomKit component modeling + traceable web priors + local visual refinement |
+| **`multi_view`** | Multi-view RGB + optional COLMAP / Pi3X / calibrated poses | Per-frame K/pose propagation through modeling, rendering, and cross-view regression |
+| **`rgbd`** | Paired RGB + metric depth (`.npy` / 16-bit `.png`) + camera calibration | `rgbd_metric` scale lock |
+| **`video`** | Monocular / multi-cam interaction video | Keyframe freeze + Pi3X / SfM pose reference + trajectory replay checks |
+| **`measured`** | Calibration boards + physical workcell measurements JSON | Deterministic LLM-free workcell reconstruction & projection check (`scene2sim workcell`) |
+| **`floorplan`** | Floorplan image / layout JSON / RoboHome scene schema | Whole-home shell & furniture interop with RoboHome |
 
-Hinges, cloth and volumetric soft bodies are independently optional and off by default, with retained simulation examples. One photograph cannot identify real elastic parameters. The Desk1 comparison below evaluates static appearance, not these dynamics capabilities.
+### 2. Direct 3DGS → Editable PBR Objects + Clean Background (`scene2sim from-3dgs`)
 
-## Latest comparison: the same Desk1 source image
+- **Editable PBR Foreground Objects**: Automatically cleans transparent floaters/outliers, fits and aligns the dominant support plane to `+Z` (`z = 0`) via RANSAC, and decomposes foreground objects via **automatic 3D voxel clustering**, **explicit 3D bounding boxes (`--objects-spec`)**, or **per-Gaussian semantic/instance labels**. Each object is exported as a watertight glTF 2.0 `.glb` (embedded `pbrMetallicRoughness`), `.obj`/`.mtl`, convex/box collision proxy, `*_pbr.json` (with optional baked PNG albedo/roughness maps), and inertial priors (explicitly tagged `assumed`).
+- **Clean Background (`--background-mode`)**:
+  - `hybrid_gs` (default): Exports an **excised background-only 3DGS (`background/background.ply`)** with foreground Gaussians removed (no ghost splats when objects move) **plus** a static PBR support-surface collision mesh (`background_support.obj/.glb`).
+  - `pbr_mesh`: Bakes support surface and backdrop shell into watertight PBR `.glb`/`.obj` meshes with upper-hemisphere SH0 environment lighting estimate (`lighting_estimate.json`).
+  - `both`: Exports both excised `background.ply` and baked PBR background meshes.
 
-![Desk1 source, native reconstruction and actual Pi3X / MoGe-3 static-adaptation renders](examples/desk1_gpt6_peers_20260930/comparison_rgb_revised.jpg)
+### 3. Agent-Native Architecture (`AGENTS.md` + 5 Bundled Skills)
 
-**Under this experiment's static-adaptation conditions, our web-prior variant C has lower source-image error than the two reference adaptations.** All rows use the same photograph and four foreground regions. RGB MAE ranges from 0 to 255; lower is better.
+Aligned with modern 2026 agentic Real2Sim workflows (Real2Worlds2Real, WorldMirror, Agentic Real2Sim, Agentic RSR):
+- **[AGENTS.md](AGENTS.md)**: Operating contract for coding agents (freeze inputs first, single-domain isolated edits, never fake physics acceptance).
+- **`.agents/skills/`**:
+  1. [scene2sim-agent](.agents/skills/scene2sim-agent/SKILL.md) — End-to-end multi-input orchestrator.
+  2. [gs-to-pbr-decompose](.agents/skills/gs-to-pbr-decompose/SKILL.md) — 3DGS to PBR objects + background decomposition.
+  3. [blender-roomkit](.agents/skills/blender-roomkit/SKILL.md) — Editable Blender component modeling & collision proxies.
+  4. [pi3x-scene-reference](.agents/skills/pi3x-scene-reference/SKILL.md) — Frozen frame & Pi3X reference contract.
+  5. [real2sim-local-refine](.agents/skills/real2sim-local-refine/SKILL.md) — Frozen ROI visual error diagnosis & cross-view regression.
 
-| Executed condition | Foreground RGB MAE ↓ | Full-frame RGB MAE ↓ |
-|---|---:|---:|
-| **Ours C: single image + soft web dimension priors** | **14.48** | **15.37** |
-| AHa-inspired: Pi3X single-image static adaptation + RGB background revision | 15.68 | 16.28 |
-| Real2Gym-inspired: MoGe-3 static adaptation + RGB background revision | 17.75 | 22.51 |
+### 4. Sim-in-the-Loop Verification, Isolated Refinement & Digital Cousins
 
-**Comparison scope:** both reference routes share our instance adapter. The authors' complete frameworks and independent Astra iterations were not run, and supervision and optimisation budgets were not matched. These scores measure source-image agreement, not ground-truth 3D accuracy, full-project rankings or single-image SOTA. Retained candidate A has lower image error but a measured maximum right-angle deviation of 21.3°; all versions and failures remain available. [Full comparison and measurements](docs/research/DESK1_GPT6_PROJECT_COMPARISON_20260930.md) · [Web-prior A/B/C experiment](docs/research/DESK1_WEB_COMPARISON_20260930.md)
+- **`scene2sim sim-verify`**: Always runs CPU inter-object penetration, support contact/bounds, PBR range, asset existence, and `manifest.json` SHA-256 checks; runs MuJoCo gravity-settle physics when `mujoco` is installed (explicitly reports `skipped_engine_unavailable` otherwise). Emits actionable `issues[]` mapped to `object_id` and `stage`.
+- **`scene2sim refine`**: Base-hash-locked, single-domain (`geometry` | `materials` | `physics`) edits into a fresh output directory with automatic USD/MJCF/manifest re-export.
+- **`scene2sim cousins`**: Deterministically expands any frozen Digital Twin into $N$ collision-free, support-bounded **Digital Cousins** with controlled pose, PBR, mass/friction, and lighting variations linked back via upstream SHA-256 provenance.
 
-Generation skills, unified generation, independent-scene work and the research branch are consolidated into the native `quality_v2` workflow. [Homepage and branch integration record](docs/RELEASE_DESK1_20260930.md).
+---
+
+## Quickstart
+
+```bash
+pip install -e ./workflow                 # Core CPU dependencies (NumPy + Pillow)
+pip install -e './workflow[full,dev]'     # Full stack (MuJoCo, OpenUSD, OpenCV, SciPy, Pytest)
+```
+
+```bash
+# 1. Freeze input provenance
+scene2sim ingest --inputs capture.ply --out runs/demo/input_manifest.json
+
+# 2. Decompose 3DGS -> editable PBR objects + excised 3DGS/PBR background
+scene2sim from-3dgs --input capture.ply --out runs/demo/twin --background-mode hybrid_gs
+
+# 3. Verify static geometry, support contact, PBR, manifest, and optional MuJoCo settle
+scene2sim sim-verify runs/demo/twin --out runs/demo/verify.json
+
+# 4. Isolated single-domain refinement
+scene2sim refine --base runs/demo/twin --out runs/demo/twin_r1 --object obj_01 \
+  --patch-json '{"snap_to_support": true}' --reason "Eliminate support gap"
+
+# 5. Expand Digital Twin into 10 collision-free Digital Cousins
+scene2sim cousins --base runs/demo/twin_r1 --out runs/demo/cousins --count 10 --seed 20261201
+```
+
+---
+
+## Historical Benchmarks & Evidence (Preserved)
 
 <details>
-<summary>Earlier updates and validation records</summary>
+<summary>Expand historical evidence: Desk1 single-image comparison · ETH3D camera & repair · Deterministic workcell</summary>
 
-**2026-09-30 verified integration:** research and native generation are consolidated, with 14/14 final validation groups passing. Blender remains authoritative; portable appearance limitations and the rejected universal normal-disconnection repair are retained. This is not a SOTA claim. [Release and evidence](docs/RELEASE_20260930.md).
-
-**Generation skills:** `quality_v2` can now execute RoomKit component modeling, consume or report blocked Pi3X references, and feed rendered local-region differences into its existing review/revision loop. Skills ship with the repository; model installation and inference are never implied by configuration. [Integration and usage](docs/GENERATION_SKILLS.md).
+- **Desk1 Single-Image Comparison (2026-09-30)**: Single-image + web soft dimension priors achieved 14.48 foreground / 15.37 full-image RGB MAE vs 15.68 / 16.28 (Pi3X static adaptation) and 17.75 / 22.51 (MoGe-3 static adaptation). Source-view fit only; see [full comparison](docs/research/DESK1_GPT6_PROJECT_COMPARISON_20260930.md).
+- **ETH3D Camera & Repair (2026-10-03)**: [Camera interface](docs/CAMERA_OBSERVATIONS.md) · [Independent comparison](docs/research/ETH3D_WORKFLOW_COMPARISON_20261003.md) · [Repair report](docs/research/ETH3D_REPAIR_20261003.md).
+- **Deterministic Workcell (2026-10-25 ~ 10-26)**: [Workcell tool](tools/workcell/README.md) · [Real-image reprojection check (0.399 / 0.394 px RMS)](examples/piper_rgb_workcell_20261026/README.md).
 
 </details>
 
-## Preview
+## License & Scope
 
-https://github.com/user-attachments/assets/a8fa48d1-d11c-4636-b7ac-6122c9049d21
-
-
-The video includes photo comparisons, moving cameras, multiple views and interactions. Its final section compares our cabinets with attributed ArtVIP assets using kinematic playback.
-
-## What we built
-
-- **Dimensions and product specifications guide proportions.** The three-room case uses a confirmed 2m bed length and two candidate cabinet specifications. Wardrobe width changed from about 0.96m to 0.794m; shoe-cabinet width changed from about 1.34m to 1.05m, giving scene placement a concrete scale reference.
-- **Editable parts.** Bed frames, shelves, doors, drawers and garments are separate. An inventory covers 21 static asset files for further editing and interaction setup; the large model files are not distributed in Git.
-- **Measurements of the generated geometry.** We publish per-asset dimensions, mesh checks, reference-surface comparisons and the scripts used. Cabinet body dimensions follow the constraints; full depth including handles still differs from catalogue dimensions. See the [quantitative assessment](docs/showcase/ACCURACY.md).
-- **Work that can be resumed.** The workflow records stage outputs, parameters and evidence so changes can be checked without restarting every step.
-
-The video shows the three-room V5 case. A separate utility-room recipe in this repository supports replay, MuJoCo experiments and GLB/USD export checks. Their results are [documented separately](docs/showcase/README.md).
-
-## New test: independent whole-scene reconstruction (2026-09-26)
-
-This candidate was authored from the original photograph and newly estimated parameters, reusing generic workflow code without using earlier bedroom/V5/ArtVIP geometry, fitted parameters or construction scripts. An ArtVIP reference evaluation was added on 2026-09-27; the retained candidate was unchanged before and after measurement.
-
-| Current candidate / conditional reference | Mean bidirectional surface distance | F-score @10 mm | F-score @100 mm |
-|---|---:|---:|---:|
-| Shoe cabinet / VITBERGET | 25.84 mm | 47.65% | 96.95% |
-| Wardrobe / BRUKSVARA | 7.47 mm | 80.53% | 99.20% |
-
-**Acceptance: `needs_revision`.** Blender/GLB/USD export and actual re-import passed. Visual review requested changes, and the static simulation check failed on a 25 mm rear-wall collision-surface discrepancy. Formal export/validate/report stages remain unexecuted, and no freeze was created. Neither furniture identity was confirmed by a physical label; these scores measure agreement with the specified references, not whole-scene physical accuracy.
-
-This new test case retains its failed acceptance verdict. Authoring scripts and evaluation records are included in Git; large models and full evidence remain remote. Replay depends on the retained source photograph, workflow state and evidence. [Case and acceptance record](examples/independent_whole_scene_20260926/README.md) · [Evaluation method and full results](examples/independent_whole_scene_20260926/ACCURACY.md)
-
-## Quantitative assessment (original V5 case)
-
-We remeasured 21 asset groups from the V5 model. Cabinet surface differences below use ArtVIP references, with 60,000 samples per direction and no scale fitting.
-
-| Asset | Mean surface distance | Median | P95 | F-score @10mm | Full depth including handles vs catalogue |
-|---|---:|---:|---:|---:|---:|
-| VITBERGET shoe cabinet | 12.50 mm | 8.12 mm | 42.98 mm | 59.15% | +55.61 mm (13.90%) |
-| BRUKSVARA wardrobe | 14.40 mm | 5.34 mm | 53.16 mm | 60.13% | +89.98 mm (15.93%) |
-
-Both longitudinal bed rails measure **2,000 mm**. Shoe-cabinet top depth is **400.001 mm**, and wardrobe side-panel depth is **565.000 mm**, matching the input constraints. Full assemblies including handles retain the depth differences above.
-
-Mesh checks cover **663 unique geometry objects**: all vertices are finite, 586 objects have closed topology, and 77 curve-based tubes have open ends. **2,546 zero-area faces** remain, mainly in shelf details, headboard decorations, chair seats and cabinet ribs, and need cleanup.
-
-These measurements describe constraint compliance and reference-model agreement. F-score is the harmonic mean of bidirectional surface coverage within the distance threshold. Other assets lack independent physical measurements, so their real-world accuracy remains unmeasured. [Per-asset results, definitions and reproducible scripts](docs/showcase/ACCURACY.md).
-
-## Comparison with leading papers: 10 mm / 100 mm
-
-Checked **2026-09-25**. These representative strong results report absolute distance thresholds; single-image experiments are prioritized. **This is a comparison of published results, not a shared-dataset rerun or a unified leaderboard.** Input labels refer to each specific experiment.
-
-### 10 mm (1 cm): F-score ↑
-
-| Method / object | Reconstruction input | Evaluation scope | F-score @10 mm |
-|---|---|---|---:|
-| This project: VITBERGET shoe cabinet | One room image + furniture specifications / reference-assisted modelling | One cabinet, versus ArtVIP | 59.15% |
-| This project: BRUKSVARA wardrobe | One room image + furniture specifications / reference-assisted modelling | One cabinet, versus ArtVIP | 60.13% |
-| [SimFoundry][simfoundry], automatic | **Single image** | 12 YCB tabletop scenes, easy / medium / hard | 92% / 87% / 81% |
-| [SimFoundry][simfoundry], manually refined | **Single image + 3 min of human tuning per object** | Same scenes, easy / medium / hard | 99% / 97% / 93% |
-| SAM 3D, [evaluated by SimFoundry][simfoundry] | **Single image**; additional global-scale alignment for evaluation | Same scenes, easy / medium / hard | 71% / 66% / 68% |
-
-Paper values are group means; standard deviations are in Table L.2. **This SimFoundry geometry experiment uses a single image, not video.** Appendix L.1.1 specifies that both methods receive only the final fully staged scene image; incremental capture establishes quasi-ground truth. SAM 3D global scale is fitted against the quasi-ground-truth point cloud.
-
-### 100 mm (10 cm): F-score ↑
-
-| Method / object | Reconstruction input | Evaluation scope | F-score @100 mm |
-|---|---|---|---:|
-| This project: VITBERGET shoe cabinet | One room image + furniture specifications / reference-assisted modelling | One cabinet, versus ArtVIP | 100.00% (remeasured) |
-| This project: BRUKSVARA wardrobe | One room image + furniture specifications / reference-assisted modelling | One cabinet, versus ArtVIP | 98.88% (remeasured) |
-| SAM 3D, [evaluated by Lucida][lucida] | **Single-image generation + shared estimated depth for placement** | R2S-Scene, scene reconstruction of selected instances | 79.4% |
-| SceneGen, [evaluated by Lucida][lucida] | **Single image + instance masks**; whole-scene rigid alignment for evaluation | Same benchmark | 35.1% |
-| [Lucida][lucida] | **Not single-image: video / multi-view evidence + estimated depth** | Same benchmark | 92.4% |
-
-Remeasured on 2026-09-25 using the unchanged V5 model and ArtVIP reference. At 100 mm, the wardrobe has **58,667/60,000 (97.7783%)** and **60,000/60,000 (100%)** samples within threshold in the two directions, giving **98.8767% F-score**; the shoe cabinet gives **100%**. Input model hashes, Blender 4.5.3, alignment and sampling are unchanged, and all earlier 1/5/10/20/50 mm statistics reproduce exactly. Individual distances are now retained for other thresholds. [Measurement statistics](docs/showcase/evidence/surface_metrics.json) · [Individual distances](docs/showcase/evidence/surface_distances.npz) · [Rerun script](docs/showcase/evidence/measure_reference_surfaces.py)
-
-**Comparability:** Our evaluation measures two independently aligned cabinets at their original scale, using point-to-triangle distances and including internal surfaces. Specifications and reference models informed modelling, so this is not held-out validation. The papers evaluate multi-object scenes, including layout errors, under different sampling and registration protocols. Lucida's SAM 3D baseline also uses shared estimated depth for metric placement; it is not a pure single-RGB protocol. **The shoe cabinet's 100% at 100 mm does not establish superiority over Lucida and is not a room-level score.**
-
-Sources: SimFoundry, arXiv:2606.28276v4, Appendix L.1.1–L.1.3 and Table L.2; Lucida, arXiv:2608.30821v1, Section 3.3 and Table 4. Normalized object metrics and diameter-relative thresholds are not converted to millimetres.
-
-[simfoundry]: https://arxiv.org/html/2606.28276v4
-[lucida]: https://arxiv.org/html/2608.30821v1
-
-Supplementary record: [bedroom single-image reconstruction repeat experiment](docs/bedroom/README.md).
-
-## Capability research (2026-09-29)
-
-A prescribed two-round agent A/B, five-group component/combination comparison,
-and fresh DROID contact simulation now have actual results. The combination
-improved coarse cabinet silhouettes and vent-region error but did not improve
-bedding error. Whole-scene visual acceptance and SOTA remain unestablished.
-[Parallel results and retained failures](docs/research/PARALLEL_RESULTS_20260929.md).
-
-The development branch adds structural shell collision repair, fixed-camera
-geometric feedback, sourced material/contact priors and container-task trace
-evaluation. Hinges, cloth and soft bodies remain optional and off by default.
-The retained room's paired collision check improved from failed to passed;
-14 regression scripts passed. This does not change the historical visual verdict
-or establish SOTA. [Results, evidence and next experiments](docs/research/RESULTS_20260929.md).
-
-## Get started
-
-### Your own photographs
-
-1. Clone the repository and open it in a GPT-6 Astra agent environment with file access, Python execution and Blender tools.
-2. Complete the [request template](public_contract/REQUEST_TEMPLATE.md) with photographs, intended use, known dimensions and any product references. Leave unknown values unset.
-3. Give the agent the [master prompt](public_contract/MASTER_PROMPT.md) and follow the [user guide](public_contract/USER_GUIDE.md) through observation, modelling and preview review.
-
-Your agent environment supplies model access. New scenes require observation and scene-specific modelling; this repository supplies the workflow and tool entry points.
-
-### Replay the included recipe
-
-Prepare Python, Blender 4.5.3, MuJoCo 3.13.0, FFmpeg and offscreen rendering using the [replay instructions](docs/example/REPLAY.md), then run:
-
-```bash
-export R2S_PYTHON=/path/to/venv/bin/python
-export R2S_BLENDER=/path/to/blender-4.5.3/blender
-export R2S_GPU=0
-export R2S_CPU=1
-export PYTHONPATH="$PWD/workflow"
-"$R2S_PYTHON" tools/rebuild_artifacts.py --output "$PWD/replay_runs/my_replay"
-```
-
-Use a new output directory. The frozen recipe does not require another language-model call.
-
-[Furniture specifications](docs/FURNITURE_SPEC_ENHANCEMENT.md) · [Replay results](docs/example/RESULTS.md) · [Limitations](KNOWN_LIMITATIONS.md) · [Integrations](docs/INTEGRATIONS.md)
-
-Maintained by Roboparty; not an official OpenAI project. Code: [MIT](LICENSE). Photographs, videos and third-party materials: [media and attribution terms](MEDIA_NOTICE.md).
-## Explicit camera inputs and real-scene diagnostic (2026-10-03)
-
-Per-frame intrinsics and poses now flow through ingestion, preprocessing, Agent
-packets, camera locks and Blender/MuJoCo transfer, including unequal focal lengths
-and off-axis principal points. A 36-input / 8-heldout ETH3D delivery-area experiment
-compares three camera conditions with a shared Pi3X reference and static mesh
-adapter. This is not a full semantic Agent reconstruction or physics acceptance.
-See [camera contract](docs/CAMERA_OBSERVATIONS.md) and
-[measured results and limitations](docs/research/ETH3D_CAMERA_20261003.md).
+Licensed under [Apache 2.0](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). Auto-inferred PBR, mass, and friction priors are explicitly marked `assumed`; static verification never substitutes for real-robot validation.

@@ -1,0 +1,303 @@
+"""End-to-end CPU tests for Scene2Sim multi-input, 3DGS-to-PBR+background,
+Digital Cousins, isolated refinement, Sim-in-the-Loop verify, and CLI."""
+from __future__ import annotations
+
+import json
+import struct
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+WORKFLOW_DIR = Path(__file__).resolve().parents[1] / "workflow"
+if str(WORKFLOW_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKFLOW_DIR))
+
+import scene2sim
+from r2s.cli import main as cli_main
+from r2s.cousins import generate_digital_cousins
+from r2s.gs_to_pbr import GaussianCloud, convert_3dgs_to_pbr_scene, load_3dgs, save_3dgs_ply
+from r2s.inputs_adapter import freeze_input_manifest, validate_input_manifest
+from r2s.scene_refine import apply_object_refinement
+from r2s.sim_verify import verify_scene
+
+
+def _make_synthetic_tabletop_3dgs(seed: int = 7, with_labels: bool = False) -> GaussianCloud:
+    """Create a realistic tabletop 3DGS: wood table plane at z=0 + red mug + blue box + floaters."""
+    rng = np.random.default_rng(seed)
+
+    # Support table plane (z ~ 0.0, x in [-0.5, 0.5], y in [-0.4, 0.4])
+    tx = rng.uniform(-0.5, 0.5, 450)
+    ty = rng.uniform(-0.4, 0.4, 450)
+    tz = rng.normal(0.0, 0.002, 450)
+    t_xyz = np.column_stack([tx, ty, tz])
+    t_rgb = np.clip(np.array([0.62, 0.46, 0.30]) + rng.normal(0, 0.02, (450, 3)), 0.05, 0.95)
+    t_lbl = np.zeros(450, dtype=np.int32)
+
+    # Foreground object 1: red mug centered around (-0.18, 0.05, z in [0.02, 0.14])
+    o1_xyz = rng.uniform([-0.23, 0.00, 0.02], [-0.13, 0.10, 0.14], (120, 3))
+    o1_rgb = np.clip(np.array([0.82, 0.14, 0.12]) + rng.normal(0, 0.02, (120, 3)), 0.05, 0.98)
+    o1_lbl = np.full(120, 1, dtype=np.int32)
+
+    # Foreground object 2: blue block centered around (0.18, -0.05, z in [0.02, 0.12])
+    o2_xyz = rng.uniform([0.12, -0.11, 0.02], [0.24, 0.01, 0.12], (110, 3))
+    o2_rgb = np.clip(np.array([0.12, 0.32, 0.85]) + rng.normal(0, 0.02, (110, 3)), 0.05, 0.98)
+    o2_lbl = np.full(110, 2, dtype=np.int32)
+
+    # Transparent floater noise (should be removed by opacity filter)
+    f_xyz = rng.uniform([-0.3, -0.3, 0.4], [0.3, 0.3, 0.8], (25, 3))
+    f_rgb = np.full((25, 3), 0.5)
+    f_lbl = np.zeros(25, dtype=np.int32)
+
+    xyz = np.vstack([t_xyz, o1_xyz, o2_xyz, f_xyz])
+    rgb = np.vstack([t_rgb, o1_rgb, o2_rgb, f_rgb])
+    opacity = np.concatenate([np.full(450 + 120 + 110, 0.92), np.full(25, 0.02)])
+    scales = np.full((xyz.shape[0], 3), 0.008)
+    rotations = np.column_stack([np.ones(xyz.shape[0]), np.zeros((xyz.shape[0], 3))])
+    labels = np.concatenate([t_lbl, o1_lbl, o2_lbl, f_lbl]) if with_labels else None
+
+    return GaussianCloud(xyz=xyz, rgb=rgb, opacity=opacity, scales=scales, rotations=rotations, labels=labels)
+
+
+def _write_splat(path: Path, cloud: GaussianCloud) -> Path:
+    dt = np.dtype([("pos", "<3f4"), ("scale", "<3f4"), ("rgba", "4u1"), ("rot", "4u1")])
+    arr = np.zeros(cloud.count, dtype=dt)
+    arr["pos"] = cloud.xyz.astype(np.float32)
+    arr["scale"] = cloud.scales.astype(np.float32)
+    arr["rgba"][:, :3] = np.clip(cloud.rgb * 255.0, 0, 255).astype(np.uint8)
+    arr["rgba"][:, 3] = np.clip(cloud.opacity * 255.0, 0, 255).astype(np.uint8)
+    arr["rot"] = np.clip(cloud.rotations * 128.0 + 128.0, 0, 255).astype(np.uint8)
+    path.write_bytes(arr.tobytes())
+    return path
+
+
+def test_multimodal_ingest_and_hash_drift_detection(tmp_path: Path):
+    # 1. 3DGS PLY modality auto-detection + metadata peek
+    cloud = _make_synthetic_tabletop_3dgs()
+    ply_path = save_3dgs_ply(tmp_path / "table.ply", cloud)
+    m_path = tmp_path / "gs_input_manifest.json"
+    doc = freeze_input_manifest(m_path, [ply_path])
+    assert doc["modality"] == "3dgs"
+    assert doc["inputs"][0]["ply_meta"]["is_3dgs"] is True
+    assert doc["inputs"][0]["ply_meta"]["vertex_count"] == cloud.count
+    check = validate_input_manifest(m_path)
+    assert check["valid"] is True and check["verified_files"] == 1
+
+    # 2. Mutating input triggers hash drift
+    ply_path.write_bytes(ply_path.read_bytes() + b"\x00")
+    drift = validate_input_manifest(m_path)
+    assert drift["valid"] is False
+    assert any("Hash drift" in e for e in drift["errors"])
+
+    # 3. Single image + RGBD + Floorplan auto-detection
+    from PIL import Image
+
+    img1 = tmp_path / "rgb_0.png"
+    img2 = tmp_path / "rgb_1.png"
+    Image.new("RGB", (64, 48), (120, 80, 40)).save(img1)
+    Image.new("RGB", (64, 48), (120, 80, 40)).save(img2)
+    depth1 = tmp_path / "depth_0.npy"
+    np.save(depth1, np.ones((48, 64), dtype=np.float32))
+
+    single = freeze_input_manifest(tmp_path / "single.json", [img1])
+    assert single["modality"] == "single_image"
+    assert single["inputs"][0]["image_size"] == [64, 48]
+
+    mv = freeze_input_manifest(tmp_path / "mv.json", [img1, img2])
+    assert mv["modality"] == "multi_view"
+
+    rgbd = freeze_input_manifest(tmp_path / "rgbd.json", [img1], depth_inputs=[depth1])
+    assert rgbd["modality"] == "rgbd"
+    assert rgbd["scale_evidence"] == "rgbd_metric"
+
+    fp_json = tmp_path / "home.json"
+    fp_json.write_text(json.dumps({"rooms": [{"id": "living"}]}), encoding="utf-8")
+    fp = freeze_input_manifest(tmp_path / "fp_manifest.json", [fp_json])
+    assert fp["modality"] == "floorplan"
+
+
+def test_3dgs_loaders_roundtrip_ply_splat_npz(tmp_path: Path):
+    cloud = _make_synthetic_tabletop_3dgs(with_labels=True)
+    ply_p = save_3dgs_ply(tmp_path / "scene.ply", cloud)
+    loaded_ply = load_3dgs(ply_p)
+    assert loaded_ply.count == cloud.count
+    assert np.allclose(loaded_ply.xyz, cloud.xyz, atol=1e-4)
+    assert np.allclose(loaded_ply.rgb, cloud.rgb, atol=1e-3)
+    assert loaded_ply.labels is not None and np.array_equal(loaded_ply.labels, cloud.labels)
+
+    splat_p = _write_splat(tmp_path / "scene.splat", cloud)
+    loaded_splat = load_3dgs(splat_p)
+    assert loaded_splat.count == cloud.count
+    assert np.allclose(loaded_splat.xyz, cloud.xyz, atol=1e-4)
+
+    npz_p = tmp_path / "scene.npz"
+    np.savez(npz_p, xyz=cloud.xyz, rgb=cloud.rgb, opacity=cloud.opacity, scales=cloud.scales, rotations=cloud.rotations)
+    loaded_npz = load_3dgs(npz_p)
+    assert loaded_npz.count == cloud.count
+
+
+def test_3dgs_to_pbr_auto_decompose_hybrid_and_pbr_mesh(tmp_path: Path):
+    cloud = _make_synthetic_tabletop_3dgs()
+    ply_p = save_3dgs_ply(tmp_path / "tabletop.ply", cloud)
+
+    out_dir = tmp_path / "twin_hybrid"
+    res = convert_3dgs_to_pbr_scene(ply_p, out_dir, background_mode="both", scene_id="tabletop-demo")
+    assert res["decomposition_mode"] == "auto_support_clusters"
+    assert res["foreground_objects"] == 2
+    assert res["background_gaussians"] < cloud.count - 200  # foreground + floaters removed
+
+    # Verify GLB header magic (glTF 2.0) and PBR material JSON
+    scene_doc = json.loads((out_dir / "scene.json").read_text(encoding="utf-8"))
+    assert len(scene_doc["objects"]) == 2
+    for obj in scene_doc["objects"]:
+        glb = out_dir / obj["assets"]["glb"]
+        raw = glb.read_bytes()
+        magic, version, total_len = struct.unpack("<III", raw[:12])
+        assert magic == 0x46546C67 and version == 2 and total_len == len(raw)
+        assert (out_dir / obj["assets"]["obj"]).is_file()
+        assert (out_dir / obj["assets"]["collision_obj"]).is_file()
+        assert (out_dir / obj["assets"]["pbr_json"]).is_file()
+
+    # Background excised 3DGS + baked PBR support + shell
+    bg_ply = out_dir / scene_doc["background"]["gaussian_ply"]
+    assert bg_ply.is_file()
+    bg_loaded = load_3dgs(bg_ply)
+    assert bg_loaded.count == scene_doc["background"]["gaussian_count"]
+    assert (out_dir / scene_doc["background"]["support_glb"]).is_file()
+    assert (out_dir / scene_doc["background"]["shell_glb"]).is_file()
+
+    # OpenUSD & MuJoCo MJCF & Manifest integrity
+    usda = (out_dir / "scene.usda").read_text(encoding="utf-8")
+    assert 'upAxis = "Z"' in usda and "UsdPreviewSurface" in usda
+    mjcf = (out_dir / "scene.xml").read_text(encoding="utf-8")
+    assert "<mujoco" in mjcf and "<freejoint" in mjcf
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema"] == "ras/scene-package/1"
+    assert manifest["producer"]["repo"] == "Roboparty/Scene2Sim"
+    assert manifest["source"]["kind"] == "3dgs"
+
+    # Verify passes static checks cleanly
+    vrep = verify_scene(out_dir, run_mujoco=False)
+    assert vrep["static_passed"] is True
+    assert vrep["passed"] is True
+    assert vrep["issues"] == []
+
+
+def test_3dgs_explicit_boxes_and_semantic_labels(tmp_path: Path):
+    cloud = _make_synthetic_tabletop_3dgs(with_labels=True)
+    ply_p = save_3dgs_ply(tmp_path / "labeled.ply", cloud)
+
+    # Semantic label mode
+    out_lbl = tmp_path / "twin_labeled"
+    res_lbl = convert_3dgs_to_pbr_scene(ply_p, out_lbl, background_mode="hybrid_gs")
+    assert res_lbl["decomposition_mode"] == "semantic_labels"
+    assert res_lbl["foreground_objects"] == 2
+
+    # Explicit boxes mode with material hints & mass override
+    spec_p = tmp_path / "objects_spec.json"
+    spec_p.write_text(json.dumps({
+        "objects": [
+            {"id": "red_mug", "category": "mug", "material_hint": "ceramic", "mass_kg": 0.32,
+             "bounds_min": [-0.25, -0.02, 0.015], "bounds_max": [-0.11, 0.12, 0.16]},
+            {"id": "blue_block", "category": "block", "material_hint": "wood",
+             "bounds_min": [0.10, -0.13, 0.015], "bounds_max": [0.26, 0.03, 0.14]},
+        ]
+    }), encoding="utf-8")
+    out_box = tmp_path / "twin_boxes"
+    res_box = convert_3dgs_to_pbr_scene(ply_p, out_box, objects_spec_path=spec_p)
+    assert res_box["decomposition_mode"] == "explicit_boxes"
+    doc = json.loads((out_box / "scene.json").read_text(encoding="utf-8"))
+    mug = next(o for o in doc["objects"] if o["id"] == "red_mug")
+    assert mug["physics"]["mass_kg"] == 0.32
+    assert mug["pbr"]["material_hint"] == "ceramic"
+    assert mug["pbr"]["baseColorFactor"][0] > 0.65  # red channel dominant
+
+
+def test_sim_verify_refine_loop_and_digital_cousins(tmp_path: Path):
+    cloud = _make_synthetic_tabletop_3dgs()
+    ply_p = save_3dgs_ply(tmp_path / "base.ply", cloud)
+    twin_dir = tmp_path / "twin"
+    convert_3dgs_to_pbr_scene(ply_p, twin_dir, background_mode="hybrid_gs")
+
+    # Inject a floating defect on obj_01 via geometry refinement
+    bad_dir = tmp_path / "twin_floating"
+    apply_object_refinement(
+        twin_dir, bad_dir, object_id="obj_01",
+        patch={"delta_position": [0.0, 0.0, 0.08]},
+        reason="Inject floating test defect",
+    )
+    bad_rep = verify_scene(bad_dir, run_mujoco=False)
+    assert bad_rep["static_passed"] is False
+    assert any(i["check"] == "support_contact" and i["object_id"] == "obj_01" for i in bad_rep["issues"])
+
+    # Reject mixed geometry + material edits
+    with pytest.raises(ValueError, match="exactly one domain"):
+        apply_object_refinement(
+            bad_dir, tmp_path / "mixed_fail", object_id="obj_01",
+            patch={"snap_to_support": True, "roughnessFactor": 0.3},
+        )
+
+    # Fix floating defect cleanly via isolated geometry refinement
+    fixed_dir = tmp_path / "twin_fixed"
+    apply_object_refinement(
+        bad_dir, fixed_dir, object_id="obj_01",
+        patch={"snap_to_support": True},
+        reason="Snap obj_01 back onto support surface",
+    )
+    fixed_rep = verify_scene(fixed_dir, run_mujoco=False)
+    assert fixed_rep["static_passed"] is True
+
+    # Generate 4 collision-free Digital Cousins from fixed Digital Twin
+    cousins_dir = tmp_path / "cousins"
+    c_manifest = generate_digital_cousins(fixed_dir, cousins_dir, count=4, seed=42)
+    assert c_manifest["count"] == 4
+    assert len(c_manifest["cousins"]) == 4
+    for entry in c_manifest["cousins"]:
+        cdir = cousins_dir / entry["dir"]
+        rep = verify_scene(cdir, run_mujoco=False)
+        assert rep["static_passed"] is True
+
+
+def test_scene2sim_cli_end_to_end(tmp_path: Path):
+    cloud = _make_synthetic_tabletop_3dgs()
+    ply_p = save_3dgs_ply(tmp_path / "cli_input.ply", cloud)
+
+    assert cli_main(["ingest", "--inputs", str(ply_p), "--out", str(tmp_path / "in.json")]) == 0
+    assert cli_main(["validate-input", str(tmp_path / "in.json")]) == 0
+    assert cli_main([
+        "from-3dgs", "--input", str(ply_p), "--out", str(tmp_path / "twin"),
+        "--background-mode", "hybrid_gs",
+    ]) == 0
+    assert cli_main(["sim-verify", str(tmp_path / "twin"), "--no-mujoco"]) == 0
+    assert cli_main([
+        "cousins", "--base", str(tmp_path / "twin"), "--out", str(tmp_path / "cousins"),
+        "--count", "2", "--seed", "7",
+    ]) == 0
+    assert scene2sim.__version__ == "0.3.0"
+
+
+def test_mujoco_dynamic_gravity_settle_verification(tmp_path: Path):
+    pytest.importorskip("mujoco")
+    cloud = _make_synthetic_tabletop_3dgs()
+    ply_p = save_3dgs_ply(tmp_path / "mj_input.ply", cloud)
+    twin_dir = tmp_path / "twin_mj"
+    convert_3dgs_to_pbr_scene(ply_p, twin_dir, background_mode="hybrid_gs")
+
+    rep = verify_scene(twin_dir, run_mujoco=True, settle_seconds=0.4)
+    assert rep["static_passed"] is True
+    assert rep["dynamic_verified"] is True
+    assert rep["checks"]["mujoco_settle"]["status"] == "passed"
+    assert rep["checks"]["mujoco_settle"]["max_displacement_m"] < 0.01
+
+    # Inject a 12 cm drop and confirm MuJoCo catches dynamic instability
+    drop_dir = tmp_path / "twin_drop"
+    apply_object_refinement(
+        twin_dir, drop_dir, object_id="obj_01",
+        patch={"delta_position": [0.0, 0.0, 0.12]},
+        reason="Inject 12cm drop for MuJoCo settle test",
+    )
+    bad = verify_scene(drop_dir, run_mujoco=True, settle_seconds=0.4)
+    assert bad["dynamic_verified"] is False
+    assert bad["checks"]["mujoco_settle"]["status"] == "failed"
+    assert any(i["check"] == "mujoco_settle" and i["object_id"] == "obj_01" for i in bad["issues"])
