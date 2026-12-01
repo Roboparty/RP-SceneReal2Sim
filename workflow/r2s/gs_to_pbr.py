@@ -465,6 +465,40 @@ def _rotation_align_to_z(normal: np.ndarray) -> np.ndarray:
     return np.eye(3) + vx + (vx @ vx) * ((1.0 - c) / (s * s))
 
 
+def _largest_2d_component_mask(xy: np.ndarray, cell_size: float = 0.06) -> np.ndarray:
+    """Return boolean mask of the largest 8-connected 2D cluster in XY."""
+    n = xy.shape[0]
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    coords = np.floor(xy / cell_size).astype(np.int64)
+    cell_to_pts: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+    for idx, c in enumerate(coords):
+        cell_to_pts[(int(c[0]), int(c[1]))].append(idx)
+    visited: set[tuple[int, int]] = set()
+    best_pts: list[int] = []
+    nbs = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+    for key in sorted(cell_to_pts.keys()):
+        if key in visited:
+            continue
+        q = collections.deque([key])
+        visited.add(key)
+        pts: list[int] = []
+        while q:
+            cx, cy = q.popleft()
+            pts.extend(cell_to_pts[(cx, cy)])
+            for dx, dy in nbs:
+                nb = (cx + dx, cy + dy)
+                if nb in cell_to_pts and nb not in visited:
+                    visited.add(nb)
+                    q.append(nb)
+        if len(pts) > len(best_pts):
+            best_pts = pts
+    mask = np.zeros(n, dtype=bool)
+    if best_pts:
+        mask[best_pts] = True
+    return mask
+
+
 def align_cloud_to_support_plane(
     cloud: GaussianCloud,
     *,
@@ -496,13 +530,20 @@ def align_cloud_to_support_plane(
         extra=dict(cloud.extra),
     )
     inlier_mask = np.abs(xyz_aligned[:, 2]) <= distance_threshold
-    inlier_pts = xyz_aligned[inlier_mask] if np.any(inlier_mask) else xyz_aligned
+    if np.any(inlier_mask):
+        inlier_indices = np.flatnonzero(inlier_mask)
+        # Keep the largest contiguous 2D support surface so detached room walls do not pollute bounds
+        comp_mask = _largest_2d_component_mask(xyz_aligned[inlier_indices, :2], cell_size=0.06)
+        primary_indices = inlier_indices[comp_mask] if np.any(comp_mask) else inlier_indices
+        inlier_pts = xyz_aligned[primary_indices]
+    else:
+        inlier_pts = xyz_aligned
     support_info = {
         "normal_original": [round(float(x), 6) for x in normal],
         "rotation_to_zup": [[round(float(v), 6) for v in row] for row in rot],
         "plane_z_after_align": 0.0 if align_gravity else round(float(plane_z), 6),
         "scale_factor": float(scale_factor),
-        "inlier_count": int(np.sum(inlier_mask)),
+        "inlier_count": int(inlier_pts.shape[0]),
         "support_bounds_min": [round(float(x), 5) for x in inlier_pts.min(axis=0)],
         "support_bounds_max": [round(float(x), 5) for x in inlier_pts.max(axis=0)],
     }
@@ -629,13 +670,25 @@ def decompose_3dgs(
             voxel_size=cluster_voxel_m,
             min_points=min_cluster_points,
         )
-        for idx, rel_indices in enumerate(clusters):
+        obj_counter = 0
+        max_support_gap_m = max(0.05, 3.0 * plane_margin_m)
+        for rel_indices in clusters:
             abs_indices = cand_indices[rel_indices]
+            pts = cloud.xyz[abs_indices]
+            # Keep only clusters physically resting near the support surface inside its XY footprint;
+            # floating backdrop fragments or detached wall segments remain in the background cloud.
+            z_min_c = float(pts[:, 2].min())
+            c_xy = pts[:, :2].mean(axis=0)
+            if z_min_c > plane_z + max_support_gap_m:
+                continue
+            if not (smin[0] <= c_xy[0] <= smax[0] and smin[1] <= c_xy[1] <= smax[1]):
+                continue
+            obj_counter += 1
             mask = np.zeros(n, dtype=bool)
             mask[abs_indices] = True
             fg_assigned |= mask
             objects.append({
-                "id": f"obj_{idx + 1:02d}",
+                "id": f"obj_{obj_counter:02d}",
                 "category": "foreground_object",
                 "material_hint": None,
                 "graspable": True,
@@ -1066,6 +1119,7 @@ def write_scene_usda(scene_doc: dict[str, Any], out_dir: Path) -> Path:
     for obj in scene_doc["objects"]:
         oid = obj["id"]
         pos = obj["pose"]["position"]
+        q = obj["pose"].get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
         dims = obj["dimensions_m"]
         mass = obj["physics"]["mass_kg"]
         lines.extend([
@@ -1075,7 +1129,8 @@ def write_scene_usda(scene_doc: dict[str, Any], out_dir: Path) -> Path:
             "        ) {",
             f"            float physics:mass = {mass:.5f}",
             f"            double3 xformOp:translate = ({pos[0]:.5f}, {pos[1]:.5f}, {pos[2]:.5f})",
-            '            uniform token[] xformOpOrder = ["xformOp:translate"]',
+            f"            quatf xformOp:orient = ({q[0]:.6f}, {q[1]:.6f}, {q[2]:.6f}, {q[3]:.6f})",
+            '            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]',
             f'            def Cube "proxy" (prepend apiSchemas = ["PhysicsCollisionAPI"]) {{',
             "                double size = 1.0",
             f"                float3 xformOp:scale = ({dims[0]:.5f}, {dims[1]:.5f}, {dims[2]:.5f})",
@@ -1116,6 +1171,7 @@ def write_scene_mjcf(scene_doc: dict[str, Any], out_dir: Path) -> Path:
         c = obj["pbr"]["baseColorFactor"]
         rough = obj["pbr"]["roughnessFactor"]
         pos = obj["pose"]["position"]
+        q = obj["pose"].get("quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
         dims = obj["dimensions_m"]
         hx_o, hy_o, hz_o = max(0.005, 0.5 * dims[0]), max(0.005, 0.5 * dims[1]), max(0.005, 0.5 * dims[2])
         mass = max(0.01, float(obj["physics"]["mass_kg"]))
@@ -1126,7 +1182,7 @@ def write_scene_mjcf(scene_doc: dict[str, Any], out_dir: Path) -> Path:
         )
         asset_lines.append(f'    <mesh name="{oid}_mesh" file="{mesh_rel}"/>')
         body_lines.extend([
-            f'    <body name="{oid}" pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}">',
+            f'    <body name="{oid}" pos="{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f}" quat="{q[0]:.6f} {q[1]:.6f} {q[2]:.6f} {q[3]:.6f}">',
             f'      <freejoint name="{oid}_free"/>',
             f'      <geom name="{oid}_col" type="box" size="{hx_o:.5f} {hy_o:.5f} {hz_o:.5f}" mass="{mass:.5f}" material="{oid}_mat" friction="{mu:.3f} 0.005 0.001"/>',
             "    </body>",

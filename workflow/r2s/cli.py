@@ -196,9 +196,6 @@ def main(argv: list[str] | None = None) -> int:
         return int(scene_package.main(ns.args) or 0)
 
     if ns.command == "workflow":
-        from .core import Workflow
-        from .contracts import apply_layout_patch, scene_check
-
         wp = argparse.ArgumentParser(prog="scene2sim workflow")
         wsub = wp.add_subparsers(dest="action", required=True)
         for name in ("run", "status", "freeze"):
@@ -218,8 +215,10 @@ def main(argv: list[str] | None = None) -> int:
         q.add_argument("--authority", required=True); q.add_argument("--evidence", action="append", default=[])
         a = wp.parse_args(ns.args)
         if a.action == "check-scene":
+            from .contracts import scene_check
             res = scene_check(json.loads(Path(a.scene).read_text(encoding="utf-8")))
         elif a.action == "patch":
+            from .contracts import apply_layout_patch
             res = apply_layout_patch(
                 json.loads(Path(a.scene).read_text(encoding="utf-8")),
                 json.loads(Path(a.patch).read_text(encoding="utf-8")),
@@ -228,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             Path(a.output).write_text(json.dumps(res, indent=2), encoding="utf-8")
         else:
+            from .core import Workflow
             w = Workflow(a.case)
             if a.action == "run":
                 res = w.run(a.until, a.retry_failed)

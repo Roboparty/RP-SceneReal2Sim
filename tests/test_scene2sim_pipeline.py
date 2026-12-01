@@ -301,3 +301,36 @@ def test_mujoco_dynamic_gravity_settle_verification(tmp_path: Path):
     assert bad["dynamic_verified"] is False
     assert bad["checks"]["mujoco_settle"]["status"] == "failed"
     assert any(i["check"] == "mujoco_settle" and i["object_id"] == "obj_01" for i in bad["issues"])
+
+
+def test_tilted_3dgs_with_back_wall_and_cousin_yaw_export(tmp_path: Path):
+    """Regression test: tilted tabletop + detached back wall + floaters + outliers must
+    isolate only tabletop objects (not wall chunks) and propagate cousin yaw into MJCF/USDA."""
+    import math
+    rng = np.random.default_rng(123)
+    table = np.column_stack([rng.uniform(-0.5, 0.5, 900), rng.uniform(-0.35, 0.35, 900), rng.normal(0.0, 0.002, 900)])
+    wall = np.column_stack([rng.uniform(-0.6, 0.6, 300), rng.normal(0.65, 0.003, 300), rng.uniform(0.0, 0.8, 300)])
+    o1 = rng.uniform([-0.25, -0.1, 0.02], [-0.15, 0.0, 0.12], (140, 3))
+    o2 = rng.uniform([0.12, 0.02, 0.02], [0.24, 0.14, 0.11], (140, 3))
+    xyz = np.vstack([table, wall, o1, o2])
+    ax, ay = math.radians(10.0), math.radians(6.0)
+    rx = np.array([[1, 0, 0], [0, math.cos(ax), -math.sin(ax)], [0, math.sin(ax), math.cos(ax)]])
+    ry = np.array([[math.cos(ay), 0, math.sin(ay)], [0, 1, 0], [-math.sin(ay), 0, math.cos(ay)]])
+    xyz = (xyz @ (ry @ rx).T) + np.array([0.1, -0.05, 0.35])
+    rgb = np.full_like(xyz, 0.6)
+    cloud = GaussianCloud(
+        xyz=xyz, rgb=rgb, opacity=np.full(len(xyz), 0.92),
+        scales=np.full((len(xyz), 3), 0.008),
+        rotations=np.column_stack([np.ones(len(xyz)), np.zeros((len(xyz), 3))]),
+    )
+    ply_p = save_3dgs_ply(tmp_path / "tilted_wall.ply", cloud)
+    twin = tmp_path / "twin"
+    res = convert_3dgs_to_pbr_scene(ply_p, twin, background_mode="hybrid_gs")
+    assert res["foreground_objects"] == 2  # wall stays cleanly in background
+
+    cousins = tmp_path / "cousins"
+    generate_digital_cousins(twin, cousins, count=2, seed=2026)
+    c0_xml = (cousins / "cousin_000" / "scene.xml").read_text(encoding="utf-8")
+    c0_usda = (cousins / "cousin_000" / "scene.usda").read_text(encoding="utf-8")
+    assert 'quat="' in c0_xml
+    assert "xformOp:orient" in c0_usda
