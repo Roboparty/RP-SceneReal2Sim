@@ -143,12 +143,20 @@ def upgrade_transmissive_materials_to_omniglass(
     *,
     scope_prefix: str = "/World",
     skip_colored_glass: bool = False,
+    thin_walled_liquid: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Upgrade Blender-exported opaque UsdPreviewSurface glass/PET/water materials to native OmniGlass.mdl.
 
     Mutates `stage` on its current edit target and returns a list of patched material records.
+    When `thin_walled_liquid` is None, automatically uses `thin_walled=True` for liquids when an
+    `OmniNuRecFieldAsset` background is present (preventing dark refracted-ray cutoff against NuRec)
+    and `thin_walled=False` otherwise (preserving full volumetric meniscus refraction).
     """
     from pxr import Gf, Sdf, Usd, UsdShade
+
+    if thin_walled_liquid is None:
+        has_nurec = any(p.GetTypeName() == "OmniNuRecFieldAsset" for p in stage.Traverse())
+        thin_walled_liquid = bool(has_nurec)
 
     patched: list[dict[str, Any]] = []
     for prim in stage.Traverse():
@@ -175,6 +183,9 @@ def upgrade_transmissive_materials_to_omniglass(
             c = spec["color"]
             if min(c) < 0.45:
                 continue
+        if spec["kind"] == "liquid":
+            spec = dict(spec)
+            spec["thin_walled"] = bool(thin_walled_liquid)
 
         og_path = f"{pstr}/OmniGlassShader"
         sh = UsdShade.Shader.Define(stage, og_path)
