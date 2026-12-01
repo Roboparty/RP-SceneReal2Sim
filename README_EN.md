@@ -20,7 +20,7 @@ Every input is frozen first into an immutable `input_manifest.json` with per-fil
 
 | Modality (`--kind`) | Typical Inputs | Scale Evidence & Route |
 |---|---|---|
-| **`3dgs`** | 3D Gaussian Splatting (`.ply` binary/ASCII, `.splat`, `.npz`, `.json`) + optional `cameras.json` / 3D boxes or semantic labels | Direct `scene2sim from-3dgs` decomposition into **editable PBR foreground objects + clean background** |
+| **`3dgs`** | 3D Gaussian Splatting (standard `.ply`, **PlayCanvas/SuperSplat/InteriorGS quantized `3dgs_compressed.ply`**, `.splat`, `.npz`, `.json`) + optional `cameras.json` / 3D boxes / **InteriorGS `labels.json`** / semantic labels | Direct `scene2sim from-3dgs` (COLMAP `y_down` / `z_up` auto-alignment + flat-base grounding) into **editable PBR foreground objects + clean background** |
 | **`single_image`** | Single RGB photo + optional dimension / web priors | Blender RoomKit component modeling + traceable web priors + local visual refinement |
 | **`multi_view`** | Multi-view RGB + optional COLMAP / Pi3X / calibrated poses | Per-frame K/pose propagation through modeling, rendering, and cross-view regression |
 | **`rgbd`** | Paired RGB + metric depth (`.npy` / 16-bit `.png`) + camera calibration | `rgbd_metric` scale lock |

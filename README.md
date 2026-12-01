@@ -20,7 +20,7 @@
 
 | 输入模态 (`--kind`) | 典型数据 | 尺度证据与处理路径 |
 |---|---|---|
-| **`3dgs`** | 3D Gaussian Splatting（`.ply` 二进制/ASCII、`.splat`、`.npz`、`.json`）+ 可选 `cameras.json` / 3D 框或语义标签 | 直接走 `scene2sim from-3dgs` 拆分为 **可编辑 PBR 前景物体 + 干净背景** |
+| **`3dgs`** | 3D Gaussian Splatting（标准 `.ply`、**PlayCanvas/SuperSplat/InteriorGS 量化压缩 `3dgs_compressed.ply`**、`.splat`、`.npz`、`.json`）+ 可选 `cameras.json` / 3D 框或 **InteriorGS `labels.json`** / 语义标签 | 直接走 `scene2sim from-3dgs`（自动识别 COLMAP `y_down` / `z_up`、平底支撑补全防倾倒）拆分为 **可编辑 PBR 前景物体 + 干净背景** |
 | **`single_image`** | 单张 RGB 照片 + 可选尺寸/联网先验 | Blender RoomKit 部件化建模 + 联网先验检索 + 局部视觉精修 |
 | **`multi_view`** | 多视角 RGB + 可选 COLMAP / Pi3X / 标定外参 | 逐帧 K/位姿约束穿透建模、渲染与跨视角回归 |
 | **`rgbd`** | 配对 RGB + 米制深度图（`.npy` / 16-bit `.png`）+ 内外参 | `rgbd_metric` 尺度冻结 |
