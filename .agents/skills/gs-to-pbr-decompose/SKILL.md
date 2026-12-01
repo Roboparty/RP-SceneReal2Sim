@@ -7,12 +7,18 @@ description: Decompose 3D Gaussian Splatting scenes (.ply, .splat, .npz, .json) 
 
 Use this skill whenever the user supplies a 3DGS reconstruction and wants interactive PBR objects separated from the background for robotics simulation.
 
+## Supported 3DGS Formats & Gravity Conventions
+
+- **Formats**: Standard binary/ASCII `.ply` (`x,y,z, f_dc_0..2, opacity, scale_0..2, rot_0..3`), **PlayCanvas / SuperSplat / InteriorGS quantized `3dgs_compressed.ply`** (`element chunk` + `packed_*`), Antimatter15 `.splat`, `.npz`, and `.json`.
+- **Gravity axes (`--input-up-axis`)**: `auto` (detects COLMAP `y_down` vs Isaac/Blender `z_up`), `colmap` / `y_down`, `y_up`, `z_up`.
+- **Flat-base grounding (default on)**: Projects unobserved undersides of resting objects to a flat horizontal support footprint pinned during smoothing, preventing partial-view tipping under MuJoCo gravity settle (disable via `--no-flat-base`).
+
 ## Decomposition Modes
 
 1. **Automatic support-plane + 3D voxel clustering** (zero annotation):
    RANSAC fits the dominant tabletop/floor support plane, aligns `+Z` up at `z = 0`, separates above-plane foreground clusters into individual PBR objects, and excises them from the background cloud.
-2. **Explicit 3D object boxes (`--objects-spec`)**:
-   Pass a JSON array/dict of `{id, category, bounds_min, bounds_max, material_hint, graspable, mass_kg}` (e.g. predicted by a VLM + 3D detector or provided by an agent) for exact semantic object separation and category-aware PBR priors (`metal`, `ceramic`, `glass`, `wood`, `plastic`, `fabric`, `rubber`).
+2. **Explicit 3D object boxes / InteriorGS `labels.json` (`--objects-spec`)**:
+   Accepts Scene2Sim `{id, category, bounds_min, bounds_max, material_hint, graspable, mass_kg}`, `{center, size}`, or **InteriorGS `labels.json`** (`instances[].bounding_box`, automatically skipping structural `wall/floor/ceiling`).
 3. **Per-Gaussian semantic/instance labels**:
    If the input `.ply`/`.npz` includes a `label` / `semantic_id` / `instance_id` property (e.g. LangSplat / Feature-3DGS / SAM3D), positive IDs automatically become separate foreground PBR objects while `0` remains background.
 

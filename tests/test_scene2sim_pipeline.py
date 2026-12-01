@@ -361,3 +361,130 @@ def test_colmap_ydown_auto_detection_and_mujoco_mesh_settle(tmp_path: Path):
     rep = verify_scene(twin, run_mujoco=True, settle_seconds=0.4)
     assert rep["static_passed"] is True
     assert rep["dynamic_verified"] is True
+
+
+def _write_playcanvas_compressed_ply(path: Path, cloud: GaussianCloud) -> Path:
+    """Write a valid PlayCanvas / SuperSplat / InteriorGS quantized 3dgs_compressed.ply."""
+    n = cloud.count
+    n_chunks = max(1, (n + 255) // 256)
+    chunk_fields = [
+        ("min_x", "<f4"), ("min_y", "<f4"), ("min_z", "<f4"),
+        ("max_x", "<f4"), ("max_y", "<f4"), ("max_z", "<f4"),
+        ("min_scale_x", "<f4"), ("min_scale_y", "<f4"), ("min_scale_z", "<f4"),
+        ("max_scale_x", "<f4"), ("max_scale_y", "<f4"), ("max_scale_z", "<f4"),
+        ("min_r", "<f4"), ("min_g", "<f4"), ("min_b", "<f4"),
+        ("max_r", "<f4"), ("max_g", "<f4"), ("max_b", "<f4"),
+    ]
+    vert_fields = [
+        ("packed_position", "<u4"),
+        ("packed_rotation", "<u4"),
+        ("packed_scale", "<u4"),
+        ("packed_color", "<u4"),
+    ]
+    chunks = np.zeros(n_chunks, dtype=np.dtype(chunk_fields))
+    verts = np.zeros(n, dtype=np.dtype(vert_fields))
+    log_s = np.log(np.clip(cloud.scales, 1e-6, 10.0))
+
+    for ci in range(n_chunks):
+        lo, hi = ci * 256, min(n, (ci + 1) * 256)
+        sub_xyz = cloud.xyz[lo:hi]
+        sub_ls = log_s[lo:hi]
+        sub_rgb = cloud.rgb[lo:hi]
+        sub_op = cloud.opacity[lo:hi]
+        pmin, pmax = sub_xyz.min(axis=0), sub_xyz.max(axis=0) + 1e-5
+        smin, smax = sub_ls.min(axis=0), sub_ls.max(axis=0) + 1e-5
+        cmin, cmax = sub_rgb.min(axis=0), sub_rgb.max(axis=0) + 1e-5
+        chunks[ci] = (
+            pmin[0], pmin[1], pmin[2], pmax[0], pmax[1], pmax[2],
+            smin[0], smin[1], smin[2], smax[0], smax[1], smax[2],
+            cmin[0], cmin[1], cmin[2], cmax[0], cmax[1], cmax[2],
+        )
+        qx = np.clip(np.round((sub_xyz[:, 0] - pmin[0]) / (pmax[0] - pmin[0]) * 2047), 0, 2047).astype(np.uint32)
+        qy = np.clip(np.round((sub_xyz[:, 1] - pmin[1]) / (pmax[1] - pmin[1]) * 1023), 0, 1023).astype(np.uint32)
+        qz = np.clip(np.round((sub_xyz[:, 2] - pmin[2]) / (pmax[2] - pmin[2]) * 2047), 0, 2047).astype(np.uint32)
+        verts["packed_position"][lo:hi] = (qx << 21) | (qy << 11) | qz
+
+        qsx = np.clip(np.round((sub_ls[:, 0] - smin[0]) / (smax[0] - smin[0]) * 2047), 0, 2047).astype(np.uint32)
+        qsy = np.clip(np.round((sub_ls[:, 1] - smin[1]) / (smax[1] - smin[1]) * 1023), 0, 1023).astype(np.uint32)
+        qsz = np.clip(np.round((sub_ls[:, 2] - smin[2]) / (smax[2] - smin[2]) * 2047), 0, 2047).astype(np.uint32)
+        verts["packed_scale"][lo:hi] = (qsx << 21) | (qsy << 11) | qsz
+
+        qr = np.clip(np.round((sub_rgb[:, 0] - cmin[0]) / (cmax[0] - cmin[0]) * 255), 0, 255).astype(np.uint32)
+        qg = np.clip(np.round((sub_rgb[:, 1] - cmin[1]) / (cmax[1] - cmin[1]) * 255), 0, 255).astype(np.uint32)
+        qb = np.clip(np.round((sub_rgb[:, 2] - cmin[2]) / (cmax[2] - cmin[2]) * 255), 0, 255).astype(np.uint32)
+        qa = np.clip(np.round(sub_op * 255), 0, 255).astype(np.uint32)
+        verts["packed_color"][lo:hi] = (qr << 24) | (qg << 16) | (qb << 8) | qa
+        verts["packed_rotation"][lo:hi] = (0 << 30) | (512 << 20) | (512 << 10) | 512  # identity quat
+
+    hdr = [
+        "ply",
+        "format binary_little_endian 1.0",
+        f"element chunk {n_chunks}",
+        *[f"property float {name}" for name, _ in chunk_fields],
+        f"element vertex {n}",
+        *[f"property uint {name}" for name, _ in vert_fields],
+        "end_header\n",
+    ]
+    with path.open("wb") as fh:
+        fh.write("\n".join(hdr).encode("ascii"))
+        fh.write(chunks.tobytes())
+        fh.write(verts.tobytes())
+    return path
+
+
+def test_playcanvas_compressed_ply_and_interiorgs_labels_adapter(tmp_path: Path):
+    """Verify native decoding of PlayCanvas/InteriorGS compressed PLY + labels.json filtering."""
+    from r2s.gs_to_pbr import load_objects_spec
+
+    cloud = _make_synthetic_tabletop_3dgs()
+    cply = _write_playcanvas_compressed_ply(tmp_path / "3dgs_compressed.ply", cloud)
+    loaded = load_3dgs(cply)
+    assert loaded.extra["source_format"] == "ply_compressed_playcanvas"
+    assert loaded.count == cloud.count
+    assert np.allclose(loaded.xyz, cloud.xyz, atol=2e-3)
+    assert np.allclose(loaded.rgb, cloud.rgb, atol=2e-2)
+
+    # InteriorGS-style labels.json (includes structural wall/floor that must be skipped + 2 furniture/object bboxes)
+    labels_p = tmp_path / "labels.json"
+    labels_p.write_text(json.dumps({
+        "instances": [
+            {"instance_id": "wall_0", "label": "wall", "bounding_box": {"min": [-1, -1, 0], "max": [1, 1, 2]}},
+            {"instance_id": "mug_1", "label": "ceramic_mug", "material": "ceramic",
+             "bounding_box": {"center": [-0.18, 0.05, 0.08], "size": [0.14, 0.14, 0.14]}},
+            {"instance_id": "block_2", "label": "wood_block", "material": "wood",
+             "bounding_box": {"min": [0.10, -0.13, 0.015], "max": [0.26, 0.03, 0.14]}},
+        ]
+    }), encoding="utf-8")
+    specs = load_objects_spec(labels_p)
+    assert len(specs) == 2 and {s["id"] for s in specs} == {"mug_1", "block_2"}
+
+    out = tmp_path / "from_compressed"
+    res = convert_3dgs_to_pbr_scene(cply, out, objects_spec_path=labels_p, background_mode="hybrid_gs")
+    assert res["foreground_objects"] == 2
+    rep = verify_scene(out, run_mujoco=False)
+    assert rep["static_passed"] is True
+
+
+def test_flat_base_grounding_prevents_tall_partial_scan_tipping(tmp_path: Path):
+    """A tall top-heavy partial scan (missing underside) must stay upright in MuJoCo with flat-base grounding."""
+    pytest.importorskip("mujoco")
+    rng = np.random.default_rng(99)
+    table = np.column_stack([rng.uniform(-0.5, 0.5, 600), rng.uniform(-0.4, 0.4, 600), rng.normal(0.0, 0.002, 600)])
+    # Tall asymmetric bottle/lamp: narrow shifted stem at bottom (z=0.02..0.15) + wide heavy top (z=0.15..0.38)
+    stem = rng.uniform([0.04, 0.04, 0.02], [0.09, 0.09, 0.16], (60, 3))
+    top = rng.uniform([-0.06, -0.06, 0.16], [0.09, 0.09, 0.38], (160, 3))
+    xyz = np.vstack([table, stem, top])
+    rgb = np.full_like(xyz, 0.6)
+    cloud = GaussianCloud(
+        xyz=xyz, rgb=rgb, opacity=np.full(len(xyz), 0.92),
+        scales=np.full((len(xyz), 3), 0.008),
+        rotations=np.column_stack([np.ones(len(xyz)), np.zeros((len(xyz), 3))]),
+    )
+    ply_p = save_3dgs_ply(tmp_path / "tall_asymmetric.ply", cloud)
+
+    twin = tmp_path / "twin_flat"
+    convert_3dgs_to_pbr_scene(ply_p, twin, ground_flat_base=True, background_mode="hybrid_gs")
+    rep = verify_scene(twin, run_mujoco=True, settle_seconds=0.5)
+    assert rep["static_passed"] is True
+    assert rep["dynamic_verified"] is True
+    assert rep["checks"]["mujoco_settle"]["max_displacement_m"] < 0.01

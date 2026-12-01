@@ -43,7 +43,7 @@ MATERIAL_PRIORS: dict[str, dict[str, float]] = {
     "plastic": {"metallic": 0.0, "roughness": 0.42, "ior": 1.46, "density": 1050.0, "mu_s": 0.48, "mu_d": 0.40, "restitution": 0.20},
     "fabric": {"metallic": 0.0, "roughness": 0.88, "ior": 1.38, "density": 350.0, "mu_s": 0.72, "mu_d": 0.62, "restitution": 0.05},
     "rubber": {"metallic": 0.0, "roughness": 0.75, "ior": 1.52, "density": 1150.0, "mu_s": 0.85, "mu_d": 0.75, "restitution": 0.35},
-    "default": {"metallic": 0.0, "roughness": 0.55, "ior": 1.46, "density": 850.0, "mu_s": 0.52, "mu_d": 0.44, "restitution": 0.15},
+    "default": {"metallic": 0.0, "roughness": 0.55, "ior": 1.46, "density": 220.0, "mu_s": 0.58, "mu_d": 0.48, "restitution": 0.12},
 }
 
 _PLY_DTYPE_MAP = {
@@ -161,8 +161,90 @@ def _extract_cloud_from_table(cols: dict[str, np.ndarray], source_format: str) -
     )
 
 
+def _decode_compressed_ply(
+    chunk_arr: np.ndarray,
+    vert_arr: np.ndarray,
+    chunk_props: set[str],
+) -> GaussianCloud:
+    """Decode PlayCanvas / SuperSplat / InteriorGS quantized `3dgs_compressed.ply`."""
+    n = int(vert_arr.shape[0])
+    if n == 0:
+        return GaussianCloud(
+            xyz=np.zeros((0, 3)), rgb=np.zeros((0, 3)), opacity=np.zeros(0),
+            scales=np.zeros((0, 3)), rotations=np.zeros((0, 4)),
+            extra={"source_format": "ply_compressed_playcanvas", "raw_count": 0},
+        )
+    cidx = np.minimum(np.arange(n, dtype=np.int64) // 256, len(chunk_arr) - 1)
+    ch = chunk_arr[cidx]
+
+    # Packed position: 11-bit X, 10-bit Y, 11-bit Z
+    pp = vert_arr["packed_position"].astype(np.uint32)
+    px = ((pp >> 21) & 0x7FF).astype(np.float64) / 2047.0
+    py = ((pp >> 11) & 0x3FF).astype(np.float64) / 1023.0
+    pz = (pp & 0x7FF).astype(np.float64) / 2047.0
+    xyz = np.column_stack([
+        ch["min_x"] + px * (ch["max_x"] - ch["min_x"]),
+        ch["min_y"] + py * (ch["max_y"] - ch["min_y"]),
+        ch["min_z"] + pz * (ch["max_z"] - ch["min_z"]),
+    ]).astype(np.float64)
+
+    # Packed log-scale: 11-bit sx, 10-bit sy, 11-bit sz
+    ps = vert_arr["packed_scale"].astype(np.uint32)
+    sx = ((ps >> 21) & 0x7FF).astype(np.float64) / 2047.0
+    sy = ((ps >> 11) & 0x3FF).astype(np.float64) / 1023.0
+    sz = (ps & 0x7FF).astype(np.float64) / 2047.0
+    log_s = np.column_stack([
+        ch["min_scale_x"] + sx * (ch["max_scale_x"] - ch["min_scale_x"]),
+        ch["min_scale_y"] + sy * (ch["max_scale_y"] - ch["min_scale_y"]),
+        ch["min_scale_z"] + sz * (ch["max_scale_z"] - ch["min_scale_z"]),
+    ]).astype(np.float64)
+    scales = np.exp(np.clip(log_s, -12.0, 4.0))
+
+    # Packed RGBA color: 8-bit R, G, B, A
+    pc = vert_arr["packed_color"].astype(np.uint32)
+    cr = ((pc >> 24) & 0xFF).astype(np.float64) / 255.0
+    cg = ((pc >> 16) & 0xFF).astype(np.float64) / 255.0
+    cb = ((pc >> 8) & 0xFF).astype(np.float64) / 255.0
+    ca = (pc & 0xFF).astype(np.float64) / 255.0
+    if {"min_r", "min_g", "min_b", "max_r", "max_g", "max_b"}.issubset(chunk_props):
+        rgb = np.column_stack([
+            ch["min_r"] + cr * (ch["max_r"] - ch["min_r"]),
+            ch["min_g"] + cg * (ch["max_g"] - ch["min_g"]),
+            ch["min_b"] + cb * (ch["max_b"] - ch["min_b"]),
+        ]).astype(np.float64)
+        rgb = np.clip(rgb, 0.0, 1.0)
+    else:
+        rgb = np.column_stack([cr, cg, cb])
+    opacity = np.clip(ca, 0.0, 1.0)
+
+    # Packed smallest-three unit quaternion: 2-bit largest index + 3x10-bit signed components
+    pr = vert_arr["packed_rotation"].astype(np.uint32)
+    largest = (pr >> 30) & 0x3
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    c0 = (((pr >> 20) & 0x3FF).astype(np.float64) / 1023.0 * 2.0 - 1.0) * inv_sqrt2
+    c1 = (((pr >> 10) & 0x3FF).astype(np.float64) / 1023.0 * 2.0 - 1.0) * inv_sqrt2
+    c2 = ((pr & 0x3FF).astype(np.float64) / 1023.0 * 2.0 - 1.0) * inv_sqrt2
+    w_rem = np.sqrt(np.clip(1.0 - (c0 * c0 + c1 * c1 + c2 * c2), 0.0, 1.0))
+    quats = np.zeros((n, 4), dtype=np.float64)
+    for k in range(4):
+        m = largest == k
+        if not np.any(m):
+            continue
+        slots = [j for j in range(4) if j != k]
+        quats[m, k] = w_rem[m]
+        quats[m, slots[0]] = c0[m]
+        quats[m, slots[1]] = c1[m]
+        quats[m, slots[2]] = c2[m]
+    quats = _normalize_quats(quats)
+
+    return GaussianCloud(
+        xyz=xyz, rgb=rgb, opacity=opacity, scales=scales, rotations=quats,
+        extra={"source_format": "ply_compressed_playcanvas", "raw_count": n, "chunks": int(len(chunk_arr))},
+    )
+
+
 def load_3dgs(path: str | Path) -> GaussianCloud:
-    """Load 3DGS from binary/ASCII `.ply`, `.splat`, `.npz`, or `.json`."""
+    """Load 3DGS from binary/ASCII `.ply`, PlayCanvas compressed `.ply`, `.splat`, `.npz`, or `.json`."""
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"3DGS input not found: {p}")
@@ -171,9 +253,7 @@ def load_3dgs(path: str | Path) -> GaussianCloud:
     if ext == ".ply":
         with p.open("rb") as fh:
             fmt = None
-            vertex_count = 0
-            in_vertex = False
-            props: list[tuple[str, str]] = []
+            elements: list[tuple[str, int, list[tuple[str, str]]]] = []
             while True:
                 line_bytes = fh.readline()
                 if not line_bytes:
@@ -183,20 +263,45 @@ def load_3dgs(path: str | Path) -> GaussianCloud:
                     fmt = line.split()[1]
                 elif line.startswith("element "):
                     parts = line.split()
-                    in_vertex = len(parts) >= 3 and parts[1] == "vertex"
-                    if in_vertex:
-                        vertex_count = int(parts[2])
-                elif line.startswith("property ") and in_vertex:
+                    if len(parts) >= 3:
+                        elements.append((parts[1], int(parts[2]), []))
+                elif line.startswith("property ") and elements:
                     parts = line.split()
                     if len(parts) == 3 and parts[1] != "list":
-                        props.append((parts[2], parts[1]))
+                        elements[-1][2].append((parts[2], parts[1]))
                 elif line == "end_header":
                     break
+
+            elem_names = {e[0] for e in elements}
+            # Detect PlayCanvas / SuperSplat / InteriorGS compressed 3DGS PLY
+            if fmt == "binary_little_endian" and "chunk" in elem_names and "vertex" in elem_names:
+                parsed: dict[str, tuple[np.ndarray, set[str]]] = {}
+                for ename, ecount, eprops in elements:
+                    dt = np.dtype([(name, "<" + _PLY_DTYPE_MAP[ptype]) for name, ptype in eprops])
+                    arr = np.frombuffer(fh.read(ecount * dt.itemsize), dtype=dt, count=ecount)
+                    parsed[ename] = (arr, {name for name, _ in eprops})
+                vert_arr, vert_props = parsed["vertex"]
+                if {"packed_position", "packed_rotation", "packed_scale", "packed_color"}.issubset(vert_props):
+                    chunk_arr, chunk_props = parsed["chunk"]
+                    return _decode_compressed_ply(chunk_arr, vert_arr, chunk_props)
+
+            # Standard vertex PLY
+            vertex_count = 0
+            props: list[tuple[str, str]] = []
+            for ename, ecount, eprops in elements:
+                if ename == "vertex":
+                    vertex_count = ecount
+                    props = eprops
+                    break
             if fmt == "binary_little_endian":
-                dtype_fields = [(name, "<" + _PLY_DTYPE_MAP[ptype]) for name, ptype in props]
-                dt = np.dtype(dtype_fields)
-                arr = np.frombuffer(fh.read(vertex_count * dt.itemsize), dtype=dt, count=vertex_count)
-                cols = {name: np.asarray(arr[name]) for name, _ in props}
+                # Skip any non-vertex elements preceding vertex
+                for ename, ecount, eprops in elements:
+                    dt = np.dtype([(name, "<" + _PLY_DTYPE_MAP[ptype]) for name, ptype in eprops])
+                    raw_block = fh.read(ecount * dt.itemsize)
+                    if ename == "vertex":
+                        arr = np.frombuffer(raw_block, dtype=dt, count=ecount)
+                        cols = {name: np.asarray(arr[name]) for name, _ in eprops}
+                        break
             elif fmt == "ascii":
                 rows = []
                 for _ in range(vertex_count):
@@ -853,8 +958,14 @@ def _voxelize_to_surface_mesh(
     *,
     resolution: int = 14,
     smooth_iters: int = 2,
+    ground_flat_base: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build a watertight triangulated surface mesh (verts, normals, uvs, faces) from points."""
+    """Build a watertight triangulated surface mesh (verts, normals, uvs, faces) from points.
+
+    When `ground_flat_base=True`, unobserved undersides of resting objects are
+    projected downward onto a flat support footprint at `z = bmin[2]` and pinned
+    during Taubin smoothing so partial-view 3DGS objects rest stably under gravity.
+    """
     bmin = xyz.min(axis=0)
     bmax = xyz.max(axis=0)
     extent = np.maximum(bmax - bmin, 1e-3)
@@ -874,7 +985,6 @@ def _voxelize_to_surface_mesh(
     if occ_idx.size == 0:
         grid[1, 1, 1] = True
     else:
-        # Fill 1-voxel gaps along each axis
         for axis in (0, 1, 2):
             s_prev = [slice(None)] * 3
             s_cur = [slice(None)] * 3
@@ -884,6 +994,32 @@ def _voxelize_to_surface_mesh(
             s_next[axis] = slice(2, None)
             padded[tuple(s_cur)] |= grid[tuple(s_prev)] & grid[tuple(s_next)]
         grid = padded
+
+    # Flat-base completion for resting tabletop/floor objects whose underside is occluded in 3DGS
+    if ground_flat_base and dims[2] >= 2:
+        # Project the full XY silhouette down onto the lowest layers so the body's
+        # center-of-mass projects cleanly inside a flat horizontal contact base.
+        footprint_xy = np.any(grid[1:-1, 1:-1, 1:-1], axis=2)
+        # Fill interior holes along X and Y in the base footprint
+        base = footprint_xy.copy()
+        for ix in range(base.shape[0]):
+            ys = np.flatnonzero(base[ix])
+            if ys.size >= 2:
+                base[ix, ys[0]:ys[-1] + 1] = True
+        for iy in range(base.shape[1]):
+            xs = np.flatnonzero(base[:, iy])
+            if xs.size >= 2:
+                base[xs[0]:xs[-1] + 1, iy] = True
+        # Extrude bottom-most occupied voxels down to z=1 (flat base) and support the base footprint
+        z_layers = max(1, min(2, int(dims[2]) // 4 + 1))
+        for iz in range(1, 1 + z_layers):
+            grid[1:-1, 1:-1, iz] |= base
+        # Ensure every column occupied above connects cleanly downward without overhanging gaps
+        lower_band = max(1, int(dims[2]) // 2)
+        for ix, iy in np.argwhere(base):
+            col = np.flatnonzero(grid[ix + 1, iy + 1, 1:1 + lower_band])
+            if col.size > 0:
+                grid[ix + 1, iy + 1, 1:1 + int(col[-1]) + 1] = True
 
     origin = bmin
     cell = extent / dims.astype(np.float64)
@@ -906,7 +1042,6 @@ def _voxelize_to_surface_mesh(
             ])
         return vid
 
-    # Six neighbor directions and CCW quad corners (viewed from outside)
     face_defs = [
         ((1, 0, 0), ((1, 0, 0), (1, 1, 0), (1, 1, 1), (1, 0, 1))),
         ((-1, 0, 0), ((0, 0, 0), (0, 0, 1), (0, 1, 1), (0, 1, 0))),
@@ -927,7 +1062,9 @@ def _voxelize_to_surface_mesh(
     verts = np.asarray(verts_list, dtype=np.float64)
     faces = np.asarray(faces_list, dtype=np.int32)
 
-    # Taubin smoothing (shrink + inflate passes preserve bounding volume)
+    # Pin bottom-plane vertices when ground_flat_base=True so Taubin smoothing preserves a flat base
+    bottom_pinned = (verts[:, 2] <= bmin[2] + 1e-4) if ground_flat_base else np.zeros(len(verts), dtype=bool)
+
     if smooth_iters > 0 and len(verts) > 8:
         adj: list[set[int]] = [set() for _ in range(len(verts))]
         for a, b, c in faces:
@@ -938,12 +1075,13 @@ def _voxelize_to_surface_mesh(
             for lam in (0.33, -0.34):
                 updated = verts.copy()
                 for i, nbs in enumerate(adj):
-                    if nbs:
+                    if nbs and not bottom_pinned[i]:
                         avg = verts[list(nbs)].mean(axis=0)
                         updated[i] = verts[i] + lam * (avg - verts[i])
                 verts = updated
-        # Clamp back to tight original bounding box so support contact z_min is preserved
         verts = np.clip(verts, bmin, bmax)
+        if ground_flat_base:
+            verts[bottom_pinned, 2] = bmin[2]
 
     # Compute smooth vertex normals
     v0 = verts[faces[:, 0]]
@@ -1328,6 +1466,80 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_STRUCTURAL_CATEGORIES = {
+    "wall", "floor", "ceiling", "roof", "window", "door", "doorframe",
+    "column", "pillar", "beam", "curtain", "background", "room",
+}
+
+
+def load_objects_spec(path: str | Path, *, skip_structural: bool = True) -> list[dict[str, Any]]:
+    """Load 3D object specifications from Scene2Sim JSON, center/size JSON, or InteriorGS labels.json."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        items = raw.get("objects") or raw.get("instances") or raw.get("labels") or raw.get("annotations") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError(f"Unsupported objects_spec structure in {path}")
+
+    specs: list[dict[str, Any]] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        cat = str(item.get("category") or item.get("label") or item.get("name") or item.get("class") or "object")
+        if skip_structural and cat.lower().strip() in _STRUCTURAL_CATEGORIES:
+            continue
+
+        bmin = bmax = None
+        if "bounds_min" in item and "bounds_max" in item:
+            bmin = np.asarray(item["bounds_min"], dtype=np.float64)
+            bmax = np.asarray(item["bounds_max"], dtype=np.float64)
+        elif "min" in item and "max" in item:
+            bmin = np.asarray(item["min"], dtype=np.float64)
+            bmax = np.asarray(item["max"], dtype=np.float64)
+        elif "center" in item and ("size" in item or "extent" in item or "dimensions" in item):
+            ctr = np.asarray(item["center"], dtype=np.float64)
+            sz = np.asarray(item.get("size") or item.get("extent") or item.get("dimensions"), dtype=np.float64)
+            bmin = ctr - 0.5 * sz
+            bmax = ctr + 0.5 * sz
+        elif "bounding_box" in item or "bbox" in item or "obb" in item:
+            bb = item.get("bounding_box") or item.get("bbox") or item.get("obb")
+            if isinstance(bb, dict):
+                if "min" in bb and "max" in bb:
+                    bmin = np.asarray(bb["min"], dtype=np.float64)
+                    bmax = np.asarray(bb["max"], dtype=np.float64)
+                elif "center" in bb and ("size" in bb or "extent" in bb):
+                    ctr = np.asarray(bb["center"], dtype=np.float64)
+                    sz = np.asarray(bb.get("size") or bb.get("extent"), dtype=np.float64)
+                    bmin = ctr - 0.5 * sz
+                    bmax = ctr + 0.5 * sz
+                elif "corners" in bb or "vertices" in bb:
+                    pts = np.asarray(bb.get("corners") or bb.get("vertices"), dtype=np.float64)
+                    bmin, bmax = pts.min(axis=0), pts.max(axis=0)
+            elif isinstance(bb, list) and len(bb) == 8:
+                pts = np.asarray(bb, dtype=np.float64)
+                bmin, bmax = pts.min(axis=0), pts.max(axis=0)
+            elif isinstance(bb, list) and len(bb) == 6:
+                arr = np.asarray(bb, dtype=np.float64)
+                bmin, bmax = arr[:3], arr[3:]
+        if bmin is None or bmax is None:
+            continue
+
+        raw_id = item.get("id") or item.get("instance_id") or f"{cat.lower().replace(' ', '_')}_{i + 1:02d}"
+        safe_id = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in str(raw_id)).strip("_") or f"obj_{i + 1:02d}"
+        specs.append({
+            "id": safe_id,
+            "category": cat,
+            "bounds_min": [float(x) for x in bmin],
+            "bounds_max": [float(x) for x in bmax],
+            "material_hint": item.get("material_hint") or item.get("material"),
+            "graspable": bool(item.get("graspable", True)),
+            "mass_kg": item.get("mass_kg"),
+            "articulation": item.get("articulation", []),
+        })
+    return specs
+
+
 def convert_3dgs_to_pbr_scene(
     input_path: str | Path,
     out_dir: str | Path,
@@ -1347,6 +1559,7 @@ def convert_3dgs_to_pbr_scene(
     max_object_extent_m: float = 1.6,
     max_objects: int = 16,
     workspace_radius_m: float | None = None,
+    ground_flat_base: bool = True,
 ) -> dict[str, Any]:
     """Convert a 3DGS scene into editable PBR foreground objects + background + scene_package."""
     if background_mode not in ("hybrid_gs", "pbr_mesh", "both"):
@@ -1358,10 +1571,7 @@ def convert_3dgs_to_pbr_scene(
         raise FileExistsError(f"Output directory already contains a frozen manifest: {out}")
     out.mkdir(parents=True, exist_ok=True)
 
-    objects_spec = None
-    if objects_spec_path is not None:
-        raw_spec = json.loads(Path(objects_spec_path).read_text(encoding="utf-8"))
-        objects_spec = raw_spec["objects"] if isinstance(raw_spec, dict) and "objects" in raw_spec else raw_spec
+    objects_spec = load_objects_spec(objects_spec_path) if objects_spec_path is not None else None
 
     raw_cloud = load_3dgs(src)
     cleaned_cloud, clean_stats = clean_gaussians(raw_cloud, min_opacity=min_opacity)
@@ -1401,9 +1611,21 @@ def convert_3dgs_to_pbr_scene(
         center = 0.5 * (bmin + bmax)
         dims = np.maximum(bmax - bmin, 0.01)
 
-        # Center mesh in object local frame so body pose sits cleanly at center
+        # Snap resting pose to support surface using the same support-gap bound as clustering
+        pos_z = float(center[2])
+        snapped_to_support = False
+        snap_margin = max(0.05, 3.0 * plane_threshold_m)
+        if abs((float(bmin[2]) - support_z)) <= snap_margin:
+            pos_z = support_z + 0.5 * float(dims[2])
+            snapped_to_support = True
+
+        # Center mesh in object local frame; complete unobserved flat base for resting objects
         local_xyz = ocloud.xyz - center
-        verts, normals, uvs, faces = _voxelize_to_surface_mesh(local_xyz, resolution=mesh_resolution)
+        verts, normals, uvs, faces = _voxelize_to_surface_mesh(
+            local_xyz,
+            resolution=mesh_resolution,
+            ground_flat_base=bool(ground_flat_base and snapped_to_support),
+        )
         obj_path, mtl_path = write_obj_mtl(
             obj_dir / f"{oid}.obj", verts, normals, uvs, faces, material_name=f"{oid}_mat", pbr=pbr
         )
@@ -1424,15 +1646,8 @@ def convert_3dgs_to_pbr_scene(
             mass_kg = float(item["mass_kg_override"])
             mass_prov = "explicit_override"
         else:
-            mass_kg = float(np.clip(volume * 0.45 * pbr["density_kg_m3"], 0.02, 50.0))
+            mass_kg = float(np.clip(volume * 0.35 * pbr["density_kg_m3"], 0.02, 25.0))
             mass_prov = "volume_density_prior_assumed"
-
-        # Snap resting pose to support surface if within 2x plane threshold
-        pos_z = float(center[2])
-        snapped_to_support = False
-        if abs((float(bmin[2]) - support_z)) <= max(0.025, 2.0 * plane_threshold_m):
-            pos_z = support_z + 0.5 * float(dims[2])
-            snapped_to_support = True
 
         obj_entry = {
             "id": oid,

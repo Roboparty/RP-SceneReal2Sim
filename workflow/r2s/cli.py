@@ -57,6 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gs.add_argument("--max-object-extent", type=float, default=1.6)
     p_gs.add_argument("--max-objects", type=int, default=16)
     p_gs.add_argument("--workspace-radius", type=float, help="Optional XY radius around support center for foreground extraction")
+    p_gs.add_argument("--no-flat-base", action="store_true", help="Disable flat-base completion for resting objects")
 
     # 3. cousins (Digital Twin -> Digital Cousins)
     p_cs = sub.add_parser("cousins", help="Generate N physically-valid Digital Cousin scenes from a frozen Digital Twin")
@@ -147,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
             max_object_extent_m=ns.max_object_extent,
             max_objects=ns.max_objects,
             workspace_radius_m=ns.workspace_radius,
+            ground_flat_base=not ns.no_flat_base,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
