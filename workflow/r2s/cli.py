@@ -9,6 +9,7 @@ from pathlib import Path
 from .cousins import generate_digital_cousins
 from .gs_to_pbr import convert_3dgs_to_pbr_scene
 from .inputs_adapter import SUPPORTED_MODALITIES, freeze_input_manifest, validate_input_manifest
+from .isaac_hybrid_upgrade import audit_video_jitter, upgrade_nurec_hybrid_usd
 from .scene_refine import apply_object_refinement, upgrade_object_asset
 from .sim_verify import verify_scene
 
@@ -104,6 +105,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_ua.add_argument("--coacd-threshold", type=float, default=0.05)
     p_ua.add_argument("--coacd-max-hulls", type=int, default=12)
     p_ua.add_argument("--reason", default="")
+
+    # 5c. upgrade-usd (Route 1+ Hybrid NuRec/3DGS -> unified Visual+Collision CAD/PBR + OmniGlass.mdl)
+    p_uu = sub.add_parser(
+        "upgrade-usd",
+        help="Upgrade an Isaac Sim NuRec/3DGS USD scene into a Route 1+ hybrid unified CAD/PBR + OmniGlass layered USD",
+    )
+    p_uu.add_argument("--orig", required=True, help="Original NuRec/3DGS USD scene path (kept unmodified)")
+    p_uu.add_argument("--out", required=True, help="Output layered USD path")
+    p_uu.add_argument("--spec", help="Optional JSON spec describing CAD visual+collision replacements")
+    p_uu.add_argument("--dynamic-prefix", default="/World/Dynamic")
+    p_uu.add_argument("--keep-dynamic-3dgs", action="store_true", help="Do not hide dynamic ParticleField3DGaussianSplat prims")
+    p_uu.add_argument("--no-omniglass", action="store_true", help="Skip automatic UsdPreviewSurface -> OmniGlass.mdl patching")
+    p_uu.add_argument("--skip-colored-glass", action="store_true", help="Keep tinted/dark glass bottles opaque to avoid caustic noise")
+    p_uu.add_argument("--report", help="Optional path to write upgrade receipt JSON")
+
+    # 5d. audit-jitter (Quantitative static-ROI temporal jitter + RTX PathTracing config gate)
+    p_aj = sub.add_parser(
+        "audit-jitter",
+        help="Audit static-ROI temporal jitter on a rendered MP4 and validate RTX PathTracing stability settings",
+    )
+    p_aj.add_argument("--video", required=True, help="Rendered MP4 video path")
+    p_aj.add_argument("--rois", help="Optional JSON dict mapping roi_name -> [y0, y1, x0, x1]")
+    p_aj.add_argument("--frame-start", type=int, default=40)
+    p_aj.add_argument("--frame-count", type=int, default=10)
+    p_aj.add_argument("--max-mean", type=float, default=0.75)
+    p_aj.add_argument("--max-p99", type=float, default=12.0)
+    p_aj.add_argument("--spp", type=int)
+    p_aj.add_argument("--total-spp", type=int)
+    p_aj.add_argument("--blend-factor", type=float)
+    p_aj.add_argument("--out", help="Optional path to write jitter audit report JSON")
 
     # 6. workcell & export-package (pass-through to existing deterministic modules)
     p_wc = sub.add_parser("workcell", help="Deterministic workcell reconstruction from measurements & targets")
@@ -229,6 +260,45 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+
+    if ns.command == "upgrade-usd":
+        spec = json.loads(Path(ns.spec).read_text(encoding="utf-8")) if ns.spec else None
+        result = upgrade_nurec_hybrid_usd(
+            ns.orig,
+            ns.out,
+            spec=spec,
+            dynamic_prefix=ns.dynamic_prefix,
+            hide_dynamic_3dgs=not ns.keep_dynamic_3dgs,
+            patch_omniglass=not ns.no_omniglass,
+            skip_colored_glass=ns.skip_colored_glass,
+        )
+        if ns.report:
+            Path(ns.report).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    if ns.command == "audit-jitter":
+        rois = json.loads(Path(ns.rois).read_text(encoding="utf-8")) if ns.rois else None
+        rtx_cfg = {}
+        if ns.spp is not None:
+            rtx_cfg["spp"] = ns.spp
+        if ns.total_spp is not None:
+            rtx_cfg["total_spp"] = ns.total_spp
+        if ns.blend_factor is not None:
+            rtx_cfg["blend_factor"] = ns.blend_factor
+        result = audit_video_jitter(
+            ns.video,
+            rois=rois,
+            frame_start=ns.frame_start,
+            frame_count=ns.frame_count,
+            rtx_config=rtx_cfg or None,
+            max_mean_threshold=ns.max_mean,
+            max_p99_threshold=ns.max_p99,
+        )
+        if ns.out:
+            Path(ns.out).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["passed"] else 2
 
     if ns.command == "workcell":
         from . import workcell
