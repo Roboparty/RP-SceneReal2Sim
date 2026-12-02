@@ -190,3 +190,156 @@ def audit_consistency(contract, source_path, render_path):
     receipt["remediation"] = {domain: HINTS[domain] for domain in issues}
     receipt["status"] = "fail" if issues else "pass"
     return receipt
+
+
+def generate_turntable_cameras(
+    center_xyz,
+    size_xyz,
+    *,
+    azimuths_deg=(0.0, 90.0, 180.0, 270.0),
+    elev_deg=22.0,
+    include_top_down=True,
+    top_elev_deg=65.0,
+    fov_deg=35.0,
+    image_size=512,
+    margin=1.55,
+):
+    """Generate a deterministic, aspect-ratio-preserving multi-view turntable camera rig for a small object.
+
+    Produces square (1:1) cameras orbiting `center_xyz` at azimuths + a steep top-down view
+    so back-side geometry, handle orientation, aspect proportions, and cavity/fill states are
+    all auditable from frozen source vs rendered views without perspective stretching.
+    """
+    import json
+    import math
+
+    cx, cy, cz = (float(center_xyz[0]), float(center_xyz[1]), float(center_xyz[2]))
+    sx, sy, sz = (float(size_xyz[0]), float(size_xyz[1]), float(size_xyz[2]))
+    radius = max(0.5 * math.sqrt(sx * sx + sy * sy + sz * sz), 0.02)
+    half_fov = math.radians(max(float(fov_deg), 5.0) * 0.5)
+    dist = (radius / math.tan(half_fov)) * float(margin)
+
+    specs = [(f"az_{int(round(az)) % 360:03d}", float(az), float(elev_deg)) for az in azimuths_deg]
+    if include_top_down:
+        specs.append((f"top_{int(round(top_elev_deg)):02d}", float(azimuths_deg[0]) if azimuths_deg else 0.0, float(top_elev_deg)))
+
+    cameras = []
+    for view_id, az_deg, el_deg in specs:
+        az = math.radians(az_deg)
+        el = math.radians(el_deg)
+        ex = cx + dist * math.cos(el) * math.cos(az)
+        ey = cy + dist * math.cos(el) * math.sin(az)
+        ez = cz + dist * math.sin(el)
+        cam = {
+            "view_id": view_id,
+            "eye_xyz": [round(ex, 6), round(ey, 6), round(ez, 6)],
+            "target_xyz": [round(cx, 6), round(cy, 6), round(cz, 6)],
+            "up_xyz": [0.0, 0.0, 1.0],
+            "fov_deg": float(fov_deg),
+            "width": int(image_size),
+            "height": int(image_size),
+            "azimuth_deg": az_deg,
+            "elevation_deg": el_deg,
+        }
+        cam["camera_sha256"] = hashlib.sha256(
+            json.dumps(cam, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        cameras.append(cam)
+    return cameras
+
+
+def letterbox_image(image, target_size=(512, 512), fill=(240, 240, 240)):
+    """Resize an image into `target_size` while strictly preserving original visual aspect ratio."""
+    tw, th = int(target_size[0]), int(target_size[1])
+    w, h = image.size
+    if w <= 0 or h <= 0:
+        return Image.new("RGB", (tw, th), fill)
+    scale = min(tw / float(w), th / float(h))
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    resized = image.convert("RGB").resize((nw, nh), Image.LANCZOS)
+    canvas = Image.new("RGB", (tw, th), fill)
+    canvas.paste(resized, ((tw - nw) // 2, (th - nh) // 2))
+    return canvas
+
+
+def audit_multiview_consistency(
+    contract,
+    view_pairs,
+    *,
+    min_views=2,
+    min_pass_ratio=1.0,
+    require_distinct_cameras=True,
+):
+    """Audit multiple registered views (e.g. 4 azimuths + top-down) of one small object.
+
+    Catches back-side flattening, wrong 3D proportions/aspect ratios, missing handles,
+    and hallucinated internal liquids/fills that single-view audits miss.
+    """
+    if not view_pairs:
+        return {
+            "schema": "scene2sim/multiview-consistency/1",
+            "status": "fail",
+            "views": [],
+            "issues": {"geometry": ["no_views_supplied"]},
+            "remediation": {"geometry": HINTS["geometry"]},
+        }
+
+    per_view = []
+    seen_cams = set()
+    dup_cams = []
+    agg_issues: dict[str, set[str]] = {}
+
+    for idx, pair in enumerate(view_pairs):
+        if isinstance(pair, dict):
+            vid = str(pair.get("view_id", f"view_{idx:02d}"))
+            src_p, ren_p = pair["source_view"], pair["render_view"]
+        else:
+            vid = f"view_{idx:02d}"
+            src_p, ren_p = pair[0], pair[1]
+        rep = audit_consistency(contract, src_p, ren_p)
+        rep["view_id"] = vid
+        cam_hash = (rep.get("source") or {}).get("camera_sha256")
+        if require_distinct_cameras and cam_hash:
+            if cam_hash in seen_cams:
+                dup_cams.append(vid)
+                rep["issues"].setdefault("geometry", []).append("duplicate_camera_view")
+                rep["status"] = "fail"
+            seen_cams.add(cam_hash)
+        for dom, codes in rep.get("issues", {}).items():
+            agg_issues.setdefault(dom, set()).update(codes)
+        per_view.append(rep)
+
+    n_total = len(per_view)
+    n_pass = sum(1 for r in per_view if r["status"] == "pass")
+    pass_ratio = float(n_pass / n_total)
+    if n_total < int(min_views):
+        agg_issues.setdefault("geometry", set()).add("insufficient_view_count")
+    if pass_ratio < float(min_pass_ratio):
+        agg_issues.setdefault("geometry", set()).add("multiview_pass_ratio_below_threshold")
+
+    ious = [r["metrics"]["mask_iou"] for r in per_view if "mask_iou" in r.get("metrics", {})]
+    aspects = [r["metrics"]["aspect_drift"] for r in per_view if "aspect_drift" in r.get("metrics", {})]
+    des = [r["metrics"]["mean_delta_e76"] for r in per_view if "mean_delta_e76" in r.get("metrics", {})]
+    worst = min(per_view, key=lambda r: (r["status"] == "pass", r.get("metrics", {}).get("mask_iou", -1.0)))
+
+    issues_out = {dom: sorted(codes) for dom, codes in agg_issues.items()}
+    return {
+        "schema": "scene2sim/multiview-consistency/1",
+        "object_id": contract.get("object_id") if isinstance(contract, dict) else None,
+        "status": "fail" if issues_out else "pass",
+        "summary": {
+            "views_total": n_total,
+            "views_passed": n_pass,
+            "pass_ratio": round(pass_ratio, 4),
+            "distinct_cameras": len(seen_cams),
+            "duplicate_camera_views": dup_cams,
+            "min_mask_iou": round(min(ious), 4) if ious else None,
+            "mean_mask_iou": round(float(np.mean(ious)), 4) if ious else None,
+            "max_aspect_drift": round(max(aspects), 4) if aspects else None,
+            "max_mean_delta_e76": round(max(des), 2) if des else None,
+            "worst_view_id": worst["view_id"],
+        },
+        "views": per_view,
+        "issues": issues_out,
+        "remediation": {dom: HINTS[dom] for dom in issues_out if dom in HINTS},
+    }

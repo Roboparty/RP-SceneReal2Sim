@@ -260,3 +260,62 @@ def test_frozen_source_metadata_and_raster_drift(sample, tmp_path):
     assert "Source view differs from frozen instance evidence" in audit_consistency(c, source, render)["issues"]["geometry"]
     with pytest.raises(ValueError, match="frozen"):
         ground_asset(c, source_view=source)
+
+
+def test_multiview_turntable_catches_back_and_topdown_failures(sample, tmp_path):
+    from r2s.consistency import audit_multiview_consistency, generate_turntable_cameras, letterbox_image
+
+    cams = generate_turntable_cameras((0.5, 0.5, 0.1), (0.09, 0.09, 0.10))
+    assert len(cams) == 5  # 4 side azimuths + 1 steep top-down view
+    assert len({cam["camera_sha256"] for cam in cams}) == 5
+    assert all(cam["width"] == cam["height"] == 512 for cam in cams)
+
+    # Verify letterbox preserves aspect ratio instead of stretching tall bottles wide
+    tall = Image.new("RGB", (60, 120), (200, 40, 40))
+    lb = letterbox_image(tall, (120, 120), fill=(0, 0, 0))
+    arr_lb = np.asarray(lb)
+    # Left/right 30px margins remain padded black; center 60px band is red -> 1:2 aspect strictly preserved!
+    assert int(arr_lb[:, :25, 0].max()) == 0 and int(arr_lb[:, 40:80, 0].min()) == 200
+
+    c, _, inv, mask, image = sample
+    pairs = []
+    source_hashes = []
+    for i, cam in enumerate(cams[:3]):
+        s_doc = read_json(packet(tmp_path, f"s_{i}", image, mask))
+        s_doc["camera_sha256"] = cam["camera_sha256"]
+        s_p = write(tmp_path / f"s_{i}.json", s_doc)
+        source_hashes.append(document_hash(s_doc))
+
+        r_doc = read_json(packet(tmp_path, f"r_{i}", image, mask, inv))
+        r_doc["camera_sha256"] = cam["camera_sha256"]
+        r_p = write(tmp_path / f"r_{i}.json", r_doc)
+        pairs.append({"view_id": cam["view_id"], "source_view": str(s_p), "render_view": str(r_p)})
+
+    c_mv = dict(c, source_view_sha256s=source_hashes)
+    # 1. All 3 distinct views pass -> PASS
+    ok_rep = audit_multiview_consistency(c_mv, pairs)
+    assert ok_rep["status"] == "pass" and ok_rep["summary"]["views_passed"] == 3
+
+    # 2. Break ONLY the back view (view 2: skinny distorted mask) while front view stays 100% perfect -> FAIL!
+    skinny_mask = np.zeros_like(mask)
+    skinny_mask[8:40, 20:28] = 255
+    r_bad_doc = read_json(packet(tmp_path, "r_2_bad", image, skinny_mask, inv))
+    r_bad_doc["camera_sha256"] = cams[2]["camera_sha256"]
+    r_bad_p = write(tmp_path / "r_2_bad.json", r_bad_doc)
+    bad_pairs = list(pairs[:2]) + [{"view_id": cams[2]["view_id"], "source_view": pairs[2]["source_view"], "render_view": str(r_bad_p)}]
+    fail_rep = audit_multiview_consistency(c_mv, bad_pairs)
+    assert fail_rep["status"] == "fail"
+    assert fail_rep["summary"]["worst_view_id"] == cams[2]["view_id"]
+    assert "aspect_drift" in fail_rep["issues"]["geometry"]
+
+    # 3. Duplicate camera cheat (submitting front view twice) -> FAIL!
+    dup_rep = audit_multiview_consistency(c_mv, [pairs[0], pairs[0]])
+    assert dup_rep["status"] == "fail"
+    assert "duplicate_camera_view" in dup_rep["issues"]["geometry"]
+
+    # 4. CLI `audit-multiview` returns 0 on pass and 2 on fail
+    c_file = write(tmp_path / "c_mv.json", c_mv)
+    pairs_file = write(tmp_path / "pairs_ok.json", pairs)
+    out_mv = tmp_path / "mv_out.json"
+    assert main(["audit-multiview", "--contract", str(c_file), "--pairs", str(pairs_file), "--out", str(out_mv)]) == 0
+    assert read_json(out_mv)["status"] == "pass"

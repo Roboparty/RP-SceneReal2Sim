@@ -153,6 +153,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_aj.add_argument("--blend-factor", type=float)
     p_aj.add_argument("--out", help="Optional path to write jitter audit report JSON")
 
+    # 5e. audit-multiview (Multi-view turntable consistency gate for small objects)
+    p_am = sub.add_parser(
+        "audit-multiview",
+        help="Audit multiple registered turntable views (side azimuths + top-down) of one small object",
+    )
+    p_am.add_argument("--contract", required=True, help="Instance-state JSON")
+    p_am.add_argument("--pairs", required=True, help="JSON list of {view_id, source_view, render_view} pairs")
+    p_am.add_argument("--min-views", type=int, default=2)
+    p_am.add_argument("--min-pass-ratio", type=float, default=1.0)
+    p_am.add_argument("--out", help="Fresh JSON receipt path")
+
     # 6. workcell & export-package (pass-through to existing deterministic modules)
     p_wc = sub.add_parser("workcell", help="Deterministic workcell reconstruction from measurements & targets")
     p_wc.add_argument("args", nargs=argparse.REMAINDER)
@@ -171,22 +182,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     ns = parser.parse_args(argv)
 
-    if ns.command in ("ground-asset", "audit-consistency"):
+    if ns.command in ("ground-asset", "audit-consistency", "audit-multiview"):
         import sqlite3
         from .asset_grounding import ground_asset
-        from .consistency import HINTS, audit_consistency
+        from .consistency import HINTS, audit_consistency, audit_multiview_consistency
         from .instance_state import read_json
 
         try:
             contract = read_json(ns.contract)
             if ns.command == "audit-consistency":
                 result = audit_consistency(contract, ns.source_view, ns.render_view)
+            elif ns.command == "audit-multiview":
+                pairs_raw = read_json(ns.pairs)
+                pairs_base = Path(ns.pairs).resolve().parent
+                pairs = []
+                for row in pairs_raw:
+                    sp = Path(row["source_view"])
+                    rp = Path(row["render_view"])
+                    pairs.append({
+                        "view_id": row.get("view_id", ""),
+                        "source_view": str(sp if sp.is_absolute() else (pairs_base / sp)),
+                        "render_view": str(rp if rp.is_absolute() else (pairs_base / rp)),
+                    })
+                result = audit_multiview_consistency(
+                    contract, pairs, min_views=ns.min_views, min_pass_ratio=ns.min_pass_ratio
+                )
             else:
                 result = ground_asset(contract, web_research=ns.web_research, local_catalog=ns.local_catalog,
                                       descriptor_catalog=ns.descriptor_catalog, dimension_tolerance=ns.dimension_tolerance,
                                       source_view=ns.source_view, scan_mesh=ns.scan_mesh, allow_generation=not ns.no_generation)
         except (OSError, ValueError, sqlite3.Error) as exc:
-            if ns.command == "audit-consistency":
+            if ns.command in ("audit-consistency", "audit-multiview"):
                 result = dict(schema="scene2sim/consistency/1", status="fail",
                               issues={"state": [str(exc)]}, remediation={"state": HINTS["state"]})
             else:
