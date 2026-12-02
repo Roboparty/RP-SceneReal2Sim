@@ -1,0 +1,34 @@
+{
+  "schema": "real2sim.web-research/1",
+  "queries": [
+    {"id": "q1", "query": "农夫山泉 饮用天然水 550ml 瓶身 尺寸 直径 高 官方"},
+    {"id": "q2", "query": "Nongfu Spring drinking natural water 550ml 380ml manufacturer dimensions"}
+  ],
+  "sources": [{
+    "id": "annual_report",
+    "type": "manufacturer",
+    "publisher": "Nongfu Spring Co., Ltd.",
+    "title": "2024 Annual Report, Management Discussion and Analysis",
+    "url": "https://static.cninfo.com.cn/finalpage/2025-04-25/1223319350.PDF#page=17",
+    "retrieved_at": "2026-12-02T00:18:49Z",
+    "snapshot_path": "annual_report_excerpt.txt",
+    "snapshot_sha256": "3a28168403171ff136d0654ae781ce25d0591aa3df8f9ca9ea26b0d682e160f3"
+  }],
+  "objects": [{
+    "object_id": "office_bottle",
+    "identity_match": "family",
+    "unresolved": [
+      "The brief names the 550 ml target. The manufacturer confirms both variants. No office barcode, label crop or packaging revision independently identifies this instance.",
+      "No manufacturer single-bottle width, depth or height established. Office radius and height are recorded separately."
+    ],
+    "priors": [],
+    "details": [{
+      "parameter": "marketed_capacities",
+      "value": "380 ml and 550 ml natural drinking water",
+      "status": "sourced_prior",
+      "source_id": "annual_report",
+      "claim_locator": "Management Discussion and Analysis, December packaging relaunch paragraph",
+      "uncertainty_note": "Commercial capacities only. Neither the photographed fill level nor external dimensions follow from this statement."
+    }]
+  }]
+}

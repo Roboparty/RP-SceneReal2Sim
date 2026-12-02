@@ -22,6 +22,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version="Scene2Sim 0.3.0")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    ground = sub.add_parser("ground-asset", help="Route an observed instance using SKU, state and metric evidence")
+    ground.add_argument("--contract", required=True, help="Instance-state JSON")
+    ground.add_argument("--web-research", help="real2sim.web-research/1 bundle with adjacent snapshots")
+    ground.add_argument("--local-catalog", help="Local SKU mesh catalog JSON")
+    ground.add_argument("--descriptor-catalog", help="Objaverse-style JSONL or SQLite catalog")
+    ground.add_argument("--source-view", help="Frozen image, mask, camera and crop manifest")
+    ground.add_argument("--scan-mesh", help="Segmented instance mesh in metric Z-up world coordinates")
+    ground.add_argument("--dimension-tolerance", type=float, default=0.15, help="Maximum scan-relative per-axis error")
+    ground.add_argument("--no-generation", action="store_true", help="Use source-textured CAD for unmatched instances")
+    ground.add_argument("--out", help="Fresh JSON receipt path (also printed to stdout)")
+
+    audit = sub.add_parser("audit-consistency", help="Compare a replacement against a frozen same-camera object crop")
+    audit.add_argument("--contract", required=True)
+    audit.add_argument("--source-view", required=True, help="Frozen source view JSON")
+    audit.add_argument("--render-view", required=True, help="Render view JSON with replacement inventory")
+    audit.add_argument("--out", help="Fresh JSON receipt path (also printed to stdout)")
+
     # 1. ingest (multi-modal input freeze)
     p_ing = sub.add_parser("ingest", help="Freeze & verify multi-modal scene inputs (image/multi_view/rgbd/video/measured/floorplan/3dgs)")
     p_ing.add_argument("--inputs", nargs="+", required=True, help="Primary input file(s)")
@@ -153,6 +170,38 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     ns = parser.parse_args(argv)
+
+    if ns.command in ("ground-asset", "audit-consistency"):
+        import sqlite3
+        from .asset_grounding import ground_asset
+        from .consistency import HINTS, audit_consistency
+        from .instance_state import read_json
+
+        try:
+            contract = read_json(ns.contract)
+            if ns.command == "audit-consistency":
+                result = audit_consistency(contract, ns.source_view, ns.render_view)
+            else:
+                result = ground_asset(contract, web_research=ns.web_research, local_catalog=ns.local_catalog,
+                                      descriptor_catalog=ns.descriptor_catalog, dimension_tolerance=ns.dimension_tolerance,
+                                      source_view=ns.source_view, scan_mesh=ns.scan_mesh, allow_generation=not ns.no_generation)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if ns.command == "audit-consistency":
+                result = dict(schema="scene2sim/consistency/1", status="fail",
+                              issues={"state": [str(exc)]}, remediation={"state": HINTS["state"]})
+            else:
+                result = dict(schema="scene2sim/asset-grounding/1", status="fail", error=str(exc))
+        payload = json.dumps(result, indent=2, allow_nan=False)
+        if ns.out:
+            output = Path(ns.out)
+            output.parent.mkdir(exist_ok=True, parents=True)
+            try:
+                with output.open("x", encoding="utf-8") as stream:
+                    stream.write(payload + "\n")
+            except OSError as exc:
+                parser.error(str(exc))
+        print(payload)
+        return 2 if result.get("status") == "fail" else 0
 
     if ns.command == "ingest":
         result = freeze_input_manifest(

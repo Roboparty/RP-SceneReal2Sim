@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Scene2Sim instance observations, metres in a right-handed Z-up world",
+  "type": "object",
+  "required": [
+    "schema", "object_id", "category", "measured_aabb_m", "z_support_m", "pose_world",
+    "fill_state", "open_state", "transparency", "label_observed", "is_interactive",
+    "organic_decor", "observed_components", "provenance"
+  ],
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "xyz": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "properties": {
+    "schema": {"const": "scene2sim/instance-state/1"},
+    "object_id": {"$ref": "#/$defs/text"},
+    "category": {"$ref": "#/$defs/text"},
+    "sku": {"anyOf": [{"$ref": "#/$defs/text"}, {"type": "null"}]},
+    "sku_identity": {"enum": ["exact_product", "family", "category", "unknown"]},
+    "measured_aabb_m": {
+      "type": "object", "required": ["min", "max"],
+      "properties": {"min": {"$ref": "#/$defs/xyz"}, "max": {"$ref": "#/$defs/xyz"}}
+    },
+    "z_support_m": {"type": "number"},
+    "pose_world": {
+      "type": "object", "required": ["translation_m", "quaternion_xyzw"],
+      "properties": {
+        "translation_m": {"$ref": "#/$defs/xyz"},
+        "quaternion_xyzw": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}}
+      }
+    },
+    "fill_state": {"enum": ["empty", "partial", "full", "unknown"]},
+    "open_state": {"enum": ["open", "closed", "unknown"]},
+    "transparency": {"enum": ["transparent", "translucent", "opaque", "unknown"]},
+    "label_observed": {"type": ["boolean", "null"]},
+    "label_texture_sha256": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+    "is_interactive": {"type": "boolean"},
+    "organic_decor": {"type": "boolean"},
+    "observed_components": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+    "source_view_sha256s": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/digest"}},
+    "provenance": {
+      "type": "object", "required": ["geometry", "pose", "state"],
+      "properties": {
+        "geometry": {"$ref": "#/$defs/text"}, "pose": {"$ref": "#/$defs/text"}, "state": {"$ref": "#/$defs/text"}
+      }
+    }
+  }
+}
